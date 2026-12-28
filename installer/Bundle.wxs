@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:bal="http://schemas.microsoft.com/wix/BalExtension">
+  <Bundle Name="iMirrorReach" Version="$(var.ProductVersion)" Manufacturer="iMirrorReach Project"
+          UpgradeCode="2077928B-0D61-4EB6-99C4-1F8748E1709F" IconSourceFile="$(var.AppIconPath)">
+    <BootstrapperApplicationRef Id="WixStandardBootstrapperApplication.RtfLicense">
+      <bal:WixStandardBootstrapperApplication LicenseFile="$(var.LicensePath)" />
+    </BootstrapperApplicationRef>
+    <Chain>
+      <MsiPackage SourceFile="$(var.MsiPath)" DisplayInternalUI="yes" Vital="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

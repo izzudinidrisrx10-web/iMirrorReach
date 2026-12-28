@@ -1,0 +1,33 @@
+[package]
+name = "imirror"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "iMirrorReach"
+path = "src/main.rs"
+
+[features]
+default = []
+ui-input-trace = []
+
+[dependencies]
+imirror-video-airplay = { path = "../video-airplay" }
+imirror-device = { path = "../device" }
+imirror-coordinate-map = { path = "../coordinate-map" }
+imirror-input-core = { path = "../input-core" }
+imirror-input-wda = { path = "../input-wda" }
+imirror-input-ble = { path = "../input-ble" }
+imirror-platform-windows = { path = "../platform-windows" }
+imirror-native-core = { path = "../native-core" }
+windows = { workspace = true, features = ["Win32_System_Console", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_System_SystemServices", "Win32_Storage_Xps", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_System_ProcessStatus", "Win32_System_Pipes", "Win32_System_IO", "Win32_Security_Authorization", "Win32_Security_Cryptography"] }
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[build-dependencies]
+find-msvc-tools = "=0.1.12"
