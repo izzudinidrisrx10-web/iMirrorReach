@@ -33,8 +33,10 @@ There is **no packaged download yet**. [Build it from source](docs/BUILDING.md).
   defeat it. See [visual pointer correction](docs/BUILDING.md#experimental-visual-pointer-correction).
 - **A clear message** when an armed Bridge is what blocks your own mouse.
 
-Swipe and typing pass their software tests but have **not yet been confirmed on a
-real iPhone**.
+Swipe and typing worked on one real iPhone on 29 December 2026: swiping left,
+right and down on the Home Screen, then typing, Backspace and Escape in search.
+With a UK keyboard layout on the iPhone, `#` arrives as `£`. Other models, layouts
+and apps have not been tried.
 
 ## Current status
 

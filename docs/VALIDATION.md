@@ -11,7 +11,8 @@ clean-Windows public-release gate.
 | USB video | User confirmed live, smooth video and orientation on iPhone15,4 / iOS 27.0 | One setup; not every iPhone/driver/Windows version |
 | Bluetooth relative control | User confirmed pairing, pointer movement and responsive movement/click/drag/wheel tests | Later source/UI changes need acceptance on their exact build |
 | Emergency release | User's responsive-test reply included the requested Ctrl+Alt+Q sequence | Repeat for each release candidate and reconnect/focus-loss cases |
-| Keyboard | Real implementation and software tests | Separate physical typing/layout coverage is incomplete |
+| Keyboard | Real implementation and software tests; Bridge typing, Backspace and Escape seen on one iPhone in Spotlight search | `#` arrives as `£` with a UK layout; other layouts and apps are untested |
+| Bridge swipe | Left, right and down seen on one iPhone's Home Screen | Swiping up, other apps and other models are untested |
 | Native UI | Dark/light screenshots, app-owned five-DPI layout checks, small-window checks; supplied logo shown in main/Settings | Actual monitor changes, high contrast and 100-click physical stress remain pending |
 | Phone-shaped window and language | User confirmed portrait without side bars, Rotate landscape, fullscreen restore, language switching, proportional manual resize and reconnect refitting | [Exact geometry and build hash](WINDOW_LAYOUT_VALIDATION.md); real multi-monitor changes remain pending |
 | Wireless video | User confirmed continuous 498x1080, then sharper/smooth 664x1440 using the existing Quality preset | [Exact build and results](WDA_PERFORMANCE_VALIDATION.md); not a 60 FPS or long-run acceptance test |

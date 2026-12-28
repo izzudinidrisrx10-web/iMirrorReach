@@ -361,8 +361,11 @@ mod tests {
             );
             assert_eq!(observed, expected);
             // The next real request must still work after a long idle interval.
-            if let Some((_, accepted)) = &mut b.last {
-                *accepted -= Duration::from_secs(3600);
+            // A computer that started less than an hour ago has no earlier Instant.
+            if let Some((_, accepted)) = &mut b.last
+                && let Some(earlier) = accepted.checked_sub(Duration::from_secs(3600))
+            {
+                *accepted = earlier;
             }
             assert!(b.poll(&m));
             assert!(b.poll(&m));

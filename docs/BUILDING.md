@@ -128,7 +128,7 @@ distance, so start small. A swipe that begins on a button or slider acts on it.
 `enter`, `tab`, `backspace` and `escape` press one key. Tap the text field first.
 The client sends about six keys per second and stops at the first failure, so
 check the field before typing the rest. The iPhone's keyboard language and
-autocorrect can change the text. On the wire this is `key:MODIFIER:USAGE`; the
+autocorrect can change the text: with a UK layout, `#` arrives as `£`. On the wire this is `key:MODIFIER:USAGE`; the
 server accepts text keys, arrows and Shift only, never Command, Control or Option.
 Typing needs the iPhone's Bluetooth keyboard connection; without it the session
 is released and the mouse stays connected. Never type passwords this way.
