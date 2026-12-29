@@ -1,6 +1,10 @@
 //! Modeless BLE diagnostics and foreground relative control.
+use crate::companion;
 use crate::control::Snapshot;
 use crate::local_bridge::Bridge;
+use crate::shapes::{self, Shape};
+use crate::theme;
+use crate::toolbar::Tooltips;
 use imirror_input_core::{DEFAULT_POINTER_SPEED, MAX_POINTER_SPEED, MIN_POINTER_SPEED};
 use imirror_input_core::{
     metrics::now_ns,
@@ -12,17 +16,19 @@ use std::{
     sync::Arc,
 };
 use windows::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TBM_SETLINESIZE, TBM_SETPAGESIZE,
-    TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN, TBS_AUTOTICKS,
+    ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SetScrollInfo, TBM_SETLINESIZE,
+    TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN, TBS_NOTICKS,
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{COLOR_WINDOW, HBRUSH},
-        System::LibraryLoader::GetModuleHandleW,
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{ClientToScreen, HDC, InvalidateRect},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            SystemServices::{SS_CENTERIMAGE, SS_RIGHT},
+        },
         UI::{
-            HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{EnableWindow, GetCapture},
+            Input::KeyboardAndMouse::{EnableWindow, GetCapture, GetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -39,11 +45,35 @@ const ARM: i32 = 435;
 const RELEASE: i32 = 436;
 const FIRST_ACTION: i32 = 437;
 const BRIDGE: i32 = 446;
+const READY: i32 = 447;
+const TARGET_TITLE: i32 = 448;
+const PAD_TITLE: i32 = 449;
+const PAD_HINT: i32 = 450;
+const DETAILS_TITLE: i32 = 451;
+const SPEED_VALUE: i32 = 452;
 const BRIDGE_TIMER: usize = 1;
 const MODES: [(i32, &str); 3] = [
-    (ARM, "Arm GUI Control"),
+    (ARM, "Arm pad"),
+    (BRIDGE, "Arm bridge"),
     (RELEASE, "Release"),
-    (BRIDGE, "Arm Bridge (BG)"),
+];
+const LABELS: [(i32, &str, isize); 8] = [
+    (READY, "Bluetooth mouse not ready", 3 | theme::ON_CARD),
+    (GUI_STATUS, "", 2 | theme::ON_CARD),
+    (TARGET_TITLE, "Send control to", theme::ON_CARD),
+    (PAD_TITLE, "Pointer pad", 3),
+    (
+        PAD_HINT,
+        "Inner arrows move a little. Outer arrows move farther.",
+        2,
+    ),
+    (SPEED_LABEL, "Mouse speed", theme::ON_CARD),
+    (
+        SPEED_HINT,
+        "For your own mouse only. The pad uses fixed steps.",
+        2 | theme::ON_CARD,
+    ),
+    (DETAILS_TITLE, "Technical details", 3),
 ];
 const ACTIONS: [(&str, GuiAction); 9] = [
     ("Fine Left", GuiAction::Move(Direction::Left, Step::Fine)),
@@ -76,8 +106,9 @@ pub struct BlePanel {
     details: HWND,
     targets: HWND,
     speed: HWND,
-    speed_label: HWND,
-    clients: Vec<String>,
+    speed_value: HWND,
+    tips: Tooltips,
+    targets_shown: Vec<(String, String)>,
     last_text: String,
     language: Option<imirror_device::Language>,
 }
@@ -88,6 +119,9 @@ struct PanelContext {
     bridge: RefCell<Option<Bridge>>,
     live: Cell<bool>,
     notice: Cell<Option<&'static str>>,
+    ready: Cell<bool>,
+    /// Subscriber IDs in the same order as the names in the target list.
+    clients: RefCell<Vec<String>>,
 }
 impl BlePanel {
     pub fn create(owner: HWND, mailbox: Arc<Mailbox>) -> windows::core::Result<Self> {
@@ -107,7 +141,6 @@ impl BlePanel {
                 lpszClassName: w!("iMirrorReachBleDiagnostics"),
                 lpfnWndProc: Some(panel_proc),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void),
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
@@ -120,161 +153,114 @@ impl BlePanel {
                 bridge: RefCell::default(),
                 live: Cell::new(false),
                 notice: Cell::new(None),
+                ready: Cell::new(false),
+                clients: RefCell::default(),
             });
+            let scale = theme::dpi(owner) as i32;
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("iMirrorReachBleDiagnostics"),
-                w!("iMirrorReach - Advanced Diagnostics / BLE control"),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                w!("iMirrorReach Diagnostics"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                560,
-                490,
+                companion::WIDTH * scale / 96,
+                companion::HEIGHT * scale / 96,
                 Some(owner),
                 None,
                 Some(instance.into()),
                 Some((&*context as *const PanelContext).cast()),
             )?;
             let result = (|| {
-                crate::app_icon::apply(window)?;
-                let speed_label = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    w!("Mouse speed: loading..."),
-                    WS_CHILD | WS_VISIBLE,
-                    8,
-                    8,
-                    180,
-                    26,
-                    Some(window),
-                    Some(HMENU(SPEED_LABEL as *mut c_void)),
-                    Some(instance.into()),
-                    None,
-                )?;
-                let speed = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("msctls_trackbar32"),
-                    w!("Mouse speed"),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(TBS_AUTOTICKS),
-                    190,
-                    8,
-                    550,
-                    32,
-                    Some(window),
-                    Some(HMENU(SPEED_SLIDER as *mut c_void)),
-                    Some(instance.into()),
-                    None,
-                )?;
-                SendMessageW(
-                    speed,
-                    TBM_SETRANGEMIN,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(MIN_POINTER_SPEED as isize)),
-                );
-                SendMessageW(
-                    speed,
-                    TBM_SETRANGEMAX,
-                    Some(WPARAM(1)),
-                    Some(LPARAM(MAX_POINTER_SPEED as isize)),
-                );
-                SendMessageW(speed, TBM_SETLINESIZE, None, Some(LPARAM(5)));
-                SendMessageW(speed, TBM_SETPAGESIZE, None, Some(LPARAM(25)));
-                SendMessageW(
-                    speed,
-                    TBM_SETPOS,
-                    Some(WPARAM(1)),
-                    Some(LPARAM(DEFAULT_POINTER_SPEED as isize)),
-                );
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    w!("Mouse speed applies to physical capture. GUI buttons use fixed steps."),
-                    WS_CHILD | WS_VISIBLE,
-                    8,
-                    44,
-                    730,
-                    24,
-                    Some(window),
-                    Some(HMENU(SPEED_HINT as *mut c_void)),
-                    Some(instance.into()),
-                    None,
-                )?;
-                let details = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("EDIT"),
-                    w!("Starting BLE diagnostics..."),
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WS_BORDER
-                        | WS_VSCROLL
-                        | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-                    8,
-                    8,
-                    750,
-                    450,
-                    Some(window),
-                    Some(HMENU(DETAILS as *mut c_void)),
-                    Some(instance.into()),
-                    None,
-                )?;
-                let targets = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("COMBOBOX"),
-                    w!(""),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                    8,
-                    470,
-                    750,
-                    180,
-                    Some(window),
-                    Some(HMENU(TARGETS as *mut c_void)),
-                    Some(instance.into()),
-                    None,
-                )?;
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    w!(""),
-                    WS_CHILD | WS_VISIBLE,
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(window),
-                    Some(HMENU(GUI_STATUS as usize as *mut c_void)),
-                    Some(instance.into()),
-                    None,
-                )?;
-                let actions = ACTIONS
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (title, _))| (FIRST_ACTION + index as i32, *title));
-                for (id, title) in MODES.into_iter().chain(actions) {
-                    let title = wide(title);
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("BUTTON"),
-                        PCWSTR(title.as_ptr()),
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED,
-                        0,
-                        0,
-                        0,
-                        0,
-                        Some(window),
-                        Some(HMENU(id as usize as *mut c_void)),
-                        Some(instance.into()),
-                        None,
-                    )?;
+                let add =
+                    |id: i32, class: PCWSTR, text: &str, style: WINDOW_STYLE, flags: isize| {
+                        let text = wide(crate::i18n::tr(text));
+                        let child = CreateWindowExW(
+                            WINDOW_EX_STYLE::default(),
+                            class,
+                            PCWSTR(text.as_ptr()),
+                            WS_CHILD | WS_VISIBLE | style,
+                            0,
+                            0,
+                            1,
+                            1,
+                            Some(window),
+                            Some(HMENU(id as usize as *mut c_void)),
+                            Some(instance.into()),
+                            None,
+                        )?;
+                        theme::add_flags(child, flags);
+                        windows::core::Result::Ok(child)
+                    };
+                for (id, text, flags) in LABELS {
+                    add(id, w!("STATIC"), text, WINDOW_STYLE::default(), flags)?;
                 }
-                Ok((details, targets, speed, speed_label))
+                let targets = add(
+                    TARGETS,
+                    w!("COMBOBOX"),
+                    "",
+                    WS_TABSTOP
+                        | WS_VSCROLL
+                        | WINDOW_STYLE(
+                            (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+                        ),
+                    theme::ON_CARD,
+                )?;
+                theme::style_combo(targets);
+                let button = WS_TABSTOP | WS_DISABLED | WINDOW_STYLE(BS_OWNERDRAW as u32);
+                for (id, title) in MODES {
+                    theme::style_button(add(id, w!("BUTTON"), title, button, 0)?);
+                }
+                let tips = Tooltips::new(window)?;
+                for (index, (title, _)) in ACTIONS.iter().enumerate() {
+                    let id = FIRST_ACTION + index as i32;
+                    let pad = (index as isize + 1) << theme::PAD_SHIFT;
+                    theme::style_button(add(id, w!("BUTTON"), title, button, pad)?);
+                }
+                let speed = add(
+                    SPEED_SLIDER,
+                    w!("msctls_trackbar32"),
+                    "Mouse speed",
+                    WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
+                    theme::ON_CARD,
+                )?;
+                theme::style_slider(speed);
+                for (message, wparam, value) in [
+                    (TBM_SETRANGEMIN, 0, MIN_POINTER_SPEED as isize),
+                    (TBM_SETRANGEMAX, 1, MAX_POINTER_SPEED as isize),
+                    (TBM_SETLINESIZE, 0, 5),
+                    (TBM_SETPAGESIZE, 0, 25),
+                    (TBM_SETPOS, 1, DEFAULT_POINTER_SPEED as isize),
+                ] {
+                    SendMessageW(speed, message, Some(WPARAM(wparam)), Some(LPARAM(value)));
+                }
+                let speed_value = add(
+                    SPEED_VALUE,
+                    w!("STATIC"),
+                    "",
+                    WINDOW_STYLE(SS_CENTERIMAGE.0 | SS_RIGHT.0),
+                    theme::ON_CARD,
+                )?;
+                let details = add(
+                    DETAILS,
+                    w!("EDIT"),
+                    "Starting BLE diagnostics...",
+                    WS_VSCROLL
+                        | WS_TABSTOP
+                        | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+                    2 | theme::ON_CARD,
+                )?;
+                Ok((details, targets, speed, speed_value, tips))
             })();
-            let (details, targets, speed, speed_label) = match result {
+            let (details, targets, speed, speed_value, tips) = match result {
                 Ok(controls) => controls,
                 Err(error) => {
                     let _ = DestroyWindow(window);
+                    theme::forget(window);
                     return Err(error);
                 }
             };
+            theme::refresh(window).apply_fonts(window);
             layout(window);
             Ok(Self {
                 window,
@@ -282,20 +268,25 @@ impl BlePanel {
                 details,
                 targets,
                 speed,
-                speed_label,
-                clients: Vec::new(),
+                speed_value,
+                tips,
+                targets_shown: Vec::new(),
                 last_text: String::new(),
                 language: None,
             })
         }
     }
     pub fn show(&self) {
+        companion::open(self.context.owner, self.window, companion::Side::Left);
         // SAFETY: This modeless window belongs to the current UI thread.
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
             let _ = SetForegroundWindow(self.window);
         }
         refresh_gui(self.window, &self.context);
+    }
+    pub fn handle(&self) -> HWND {
+        self.window
     }
     pub fn hide(&self) {
         self.context.mailbox.release_gui(None);
@@ -318,25 +309,35 @@ impl BlePanel {
             // SAFETY: Update only this diagnostic window's title/buttons. Protocol
             // names, peer data and raw driver errors remain technical text.
             unsafe {
-                let title = wide(&format!(
-                    "iMirrorReach — {}",
-                    crate::i18n::tr("Advanced Diagnostics")
-                ));
+                let title = wide(crate::i18n::tr("iMirrorReach Diagnostics"));
                 let _ = SetWindowTextW(self.window, PCWSTR(title.as_ptr()));
-                let actions = ACTIONS
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (title, _))| (FIRST_ACTION + index as i32, *title));
-                for (id, name) in MODES.into_iter().chain(actions) {
-                    if let Ok(button) = GetDlgItem(Some(self.window), id) {
-                        let caption = wide(crate::i18n::tr(name));
-                        let _ = SetWindowTextW(button, PCWSTR(caption.as_ptr()));
+                let relabel = |id, name: &str| {
+                    let control = GetDlgItem(Some(self.window), id).ok()?;
+                    let caption = wide(crate::i18n::tr(name));
+                    let _ = SetWindowTextW(control, PCWSTR(caption.as_ptr()));
+                    Some(control)
+                };
+                for (id, name) in MODES {
+                    relabel(id, name);
+                }
+                for (id, name, _) in LABELS {
+                    relabel(id, name);
+                }
+                for (index, (name, _)) in ACTIONS.iter().enumerate() {
+                    if let Some(button) = relabel(FIRST_ACTION + index as i32, name) {
+                        self.tips.set(button, name);
                     }
                 }
                 self.context.status.borrow_mut().clear();
+                self.show_ready(self.context.ready.get());
+                layout(self.window);
             }
         }
         let d = &input.ble;
+        let ready = input.ready && (input.mode == 2 || d.mouse_ready());
+        if self.context.ready.get() != ready {
+            self.show_ready(ready);
+        }
         let percent =
             if (MIN_POINTER_SPEED..=MAX_POINTER_SPEED).contains(&input.pointer_speed_percent) {
                 input.pointer_speed_percent
@@ -363,7 +364,7 @@ impl BlePanel {
             d.keyboard_subscribers.join("\r\n")
         };
         let observations = &d.enumeration;
-        let pointer_clients = &d.mouse_subscribers;
+        let targets = target_names(&d.mouse_subscribers, observations);
         let events = observations
             .events
             .iter()
@@ -422,13 +423,13 @@ impl BlePanel {
                 .unwrap_or_else(|| "unavailable".into())
         );
         let text = format!(
-            "Control ready: {} | Transition queue: {}/{}\r\nDiagnostic file error: {}\r\nInput performance (software latency, not phone display latency):\r\n{:#?}\r\n\r\n{}",
+            "{text}\r\n\r\nControl ready: {} | Transition queue: {}/{}\r\nDiagnostic file error: {}\r\n\r\nInput performance (software latency, not phone display latency):\r\n{}",
             input.ready,
             input.transition_queue_depth,
             imirror_input_core::relative::MAX_TRANSITIONS,
             input.diagnostics_error.as_deref().unwrap_or("none"),
-            input.performance,
-            text
+            // The native edit control needs CRLF to start a new line.
+            format!("{:#?}", input.performance).replace('\n', "\r\n"),
         );
         let text = if input.wda_runtime.is_some() || input.mode == 2 {
             format!(
@@ -463,40 +464,101 @@ impl BlePanel {
                     Some(WPARAM(1)),
                     Some(LPARAM(percent as isize)),
                 );
-                let caption = wide(&format!("{}: {percent}%", crate::i18n::tr("Mouse speed")));
-                let _ = SetWindowTextW(self.speed_label, PCWSTR(caption.as_ptr()));
+                set_text(self.speed_value, &format!("{percent}%"));
             }
             if text != self.last_text {
                 let utf16 = wide(&text);
                 let _ = SetWindowTextW(self.details, PCWSTR(utf16.as_ptr()));
                 self.last_text = text;
             }
-            if &self.clients != pointer_clients {
+            if self.targets_shown != targets {
                 SendMessageW(self.targets, CB_RESETCONTENT, None, None);
-                for id in pointer_clients {
-                    let id = wide(id);
+                for (_, name) in &targets {
+                    let name = wide(name);
                     SendMessageW(
                         self.targets,
                         CB_ADDSTRING,
                         None,
-                        Some(LPARAM(id.as_ptr() as isize)),
+                        Some(LPARAM(name.as_ptr() as isize)),
                     );
                 }
-                self.clients = pointer_clients.clone();
+                self.context
+                    .clients
+                    .replace(targets.iter().map(|(id, _)| id.clone()).collect());
+                self.targets_shown = targets;
             }
             let selection = d
                 .selected_target
                 .as_ref()
-                .and_then(|id| self.clients.iter().position(|x| x == id));
-            SendMessageW(
-                self.targets,
-                CB_SETCURSEL,
-                Some(WPARAM(selection.unwrap_or(usize::MAX))),
-                None,
-            );
+                .and_then(|id| self.targets_shown.iter().position(|(x, _)| x == id));
+            // Leave an open list alone, so an update cannot move the user's choice.
+            let wanted = selection.map_or(-1, |index| index as isize);
+            if SendMessageW(self.targets, CB_GETDROPPEDSTATE, None, None).0 == 0
+                && SendMessageW(self.targets, CB_GETCURSEL, None, None).0 != wanted
+            {
+                SendMessageW(
+                    self.targets,
+                    CB_SETCURSEL,
+                    Some(WPARAM(wanted as usize)),
+                    None,
+                );
+            }
         }
         refresh_gui(self.window, &self.context);
     }
+    fn show_ready(&self, ready: bool) {
+        self.context.ready.set(ready);
+        // SAFETY: Owned label and window; the dot beside the label is repainted.
+        unsafe {
+            if let Ok(label) = GetDlgItem(Some(self.window), READY) {
+                set_text(
+                    label,
+                    crate::i18n::tr(if ready {
+                        "Ready to control the iPhone"
+                    } else {
+                        "Bluetooth mouse not ready"
+                    }),
+                );
+            }
+            let _ = InvalidateRect(Some(self.window), None, true);
+        }
+    }
+}
+/// Change a label only when needed, so periodic updates do not flicker.
+fn set_text(window: HWND, text: &str) {
+    let text = wide(text);
+    let mut old = [0u16; 128];
+    // SAFETY: Owned control, fixed writable buffer and NUL-terminated input.
+    unsafe {
+        let count = GetWindowTextW(window, &mut old).max(0) as usize;
+        if old[..count] != text[..text.len() - 1] {
+            let _ = SetWindowTextW(window, PCWSTR(text.as_ptr()));
+        }
+    }
+}
+/// Subscriber IDs with the names Windows knows. Addresses are not shown in the
+/// list; equal names are numbered. Unknown subscribers keep their full ID.
+fn target_names(ids: &[String], seen: &imirror_input_ble::Observation) -> Vec<(String, String)> {
+    fn name<'a>(seen: &'a imirror_input_ble::Observation, id: &'a str) -> &'a str {
+        seen.connected_le
+            .get(id)
+            .map(|peer| peer.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id)
+    }
+    ids.iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let same = |other: &&String| name(seen, other) == name(seen, id);
+            let text = if ids.iter().filter(same).count() > 1 {
+                let number = ids[..=index].iter().filter(same).count();
+                format!("{} ({number})", name(seen, id))
+            } else {
+                name(seen, id).to_owned()
+            };
+            (id.clone(), text)
+        })
+        .collect()
 }
 impl Drop for BlePanel {
     fn drop(&mut self) {
@@ -505,72 +567,227 @@ impl Drop for BlePanel {
             if IsWindow(Some(self.window)).as_bool() {
                 let _ = DestroyWindow(self.window);
             }
+            theme::forget(self.window);
+        }
+    }
+}
+/// Vertical positions at 100% scale. The pad is centred; technical details take
+/// whatever height is left.
+const STATUS_CARD: (i32, i32) = (12, 146);
+const DIVIDER: i32 = 94;
+const PAD_CENTER: i32 = 346;
+const PAD_OUTER: i32 = 112;
+const PAD_INNER: i32 = 68;
+const SPEED_CARD: (i32, i32) = (500, 592);
+const DETAILS_TOP: i32 = 612;
+/// A window shorter than this scrolls instead of hiding the technical details.
+const LEAST: i32 = DETAILS_TOP + 26 + 150 + 16;
+/// The drawing area, moved up by the scroll position and at least `LEAST` tall.
+fn content(hwnd: HWND, theme: &theme::Theme) -> RECT {
+    let mut client = RECT::default();
+    let mut info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_POS,
+        ..Default::default()
+    };
+    // SAFETY: Read-only size and scroll position of this live window.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+        let _ = GetScrollInfo(hwnd, SB_VERT, &mut info);
+    }
+    client.top = -info.nPos;
+    client.bottom = client.top + client.bottom.max(theme.px(LEAST));
+    client
+}
+/// Scroll just enough to show a control reached with the keyboard.
+pub fn reveal_focus(hwnd: HWND) {
+    // SAFETY: Read-only geometry of the focused child of this live window.
+    unsafe {
+        let focus = GetFocus();
+        let (mut child, mut client) = (RECT::default(), RECT::default());
+        if !IsChild(hwnd, focus).as_bool()
+            || GetWindowRect(focus, &mut child).is_err()
+            || GetClientRect(hwnd, &mut client).is_err()
+        {
+            return;
+        }
+        let mut origin = POINT::default();
+        let _ = ClientToScreen(hwnd, &mut origin);
+        let (top, bottom) = (child.top - origin.y, child.bottom - origin.y);
+        let delta = if top < 8 {
+            top - 8
+        } else {
+            (bottom + 8 - client.bottom).max(0).min(top - 8)
+        };
+        if delta != 0 {
+            crate::settings_window::scroll(hwnd, -1, delta);
+            layout(hwnd);
         }
     }
 }
 fn layout(hwnd: HWND) {
+    let theme = theme::current(hwnd);
+    let px = |n| theme.px(n);
     // SAFETY: Only handles of this live panel's own child controls are used.
     unsafe {
-        let mut rect = RECT::default();
-        if GetClientRect(hwnd, &mut rect).is_err() {
+        let mut view = RECT::default();
+        if GetClientRect(hwnd, &mut view).is_err() {
             return;
         }
-        let scale = GetDpiForWindow(hwnd) as f64 / 96.0;
-        let px = |n: f64| (n * scale).round() as i32;
-        let width = (rect.right - px(16.0)).max(1);
-        let place = |id, x, y, w, h| {
+        let info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE,
+            nMax: view.bottom.max(px(LEAST)) - 1,
+            nPage: view.bottom.max(1) as u32,
+            ..Default::default()
+        };
+        SetScrollInfo(hwnd, SB_VERT, &info, true);
+        // Read again: the scroll bar may have changed the width.
+        let client = content(hwnd, &theme);
+        let place = |id, x: i32, y: i32, w: i32, h: i32| {
             if let Ok(control) = GetDlgItem(Some(hwnd), id) {
-                let _ = MoveWindow(control, x, px(y), w, px(h), true);
+                let _ = MoveWindow(control, x, client.top + y, w.max(1), h.max(1), true);
             }
         };
-        place(GUI_STATUS, px(8.0), 8.0, width, 24.0);
-        let cell = width / 4;
-        let button_width = (cell - px(4.0)).max(1);
-        for (index, id) in [ARM, RELEASE, FIRST_ACTION + 8, BRIDGE]
-            .into_iter()
-            .enumerate()
-        {
-            place(id, px(8.0) + index as i32 * cell, 32.0, button_width, 28.0);
+        let (left, right) = (px(16), client.right - px(16));
+        let (inner, inner_width) = (left + px(14), right - left - px(28));
+        let top = px(STATUS_CARD.0);
+        place(
+            READY,
+            inner + px(18),
+            top + px(12),
+            inner_width - px(18),
+            px(20),
+        );
+        // Room for two lines: the bridge label is long.
+        place(GUI_STATUS, inner, top + px(38), inner_width, px(36));
+        let target = px(DIVIDER) + px(10);
+        let title = GetDlgItem(Some(hwnd), TARGET_TITLE)
+            .map(|label| theme.text_width(label))
+            .unwrap_or(0)
+            .min(inner_width / 2);
+        place(TARGET_TITLE, inner, target + px(6), title, px(20));
+        let list = inner + title + px(14);
+        place(TARGETS, list, target, right - px(14) - list, px(160));
+
+        place(PAD_TITLE, left + px(2), px(162), right - left, px(20));
+        let gap = px(8);
+        let width = (right - left - 2 * gap) / 3;
+        for (index, (id, _)) in MODES.into_iter().enumerate() {
+            let x = left + index as i32 * (width + gap);
+            place(id, x, px(188), width, px(34));
         }
-        for index in 0..8 {
+        let center = (client.right / 2, px(PAD_CENTER));
+        for index in 0..ACTIONS.len() as i32 {
+            let (distance, size) = match index {
+                0..4 => (px(48), px(32)),
+                4..8 => (px(90), px(36)),
+                _ => (0, px(56)),
+            };
+            let (dx, dy) = if index == 8 {
+                (0, 0)
+            } else {
+                [(-1, 0), (0, -1), (0, 1), (1, 0)][(index % 4) as usize]
+            };
             place(
                 FIRST_ACTION + index,
-                px(8.0) + (index % 4) * cell,
-                64.0 + f64::from(index / 4) * 32.0,
-                button_width,
-                28.0,
+                center.0 + dx * distance - size / 2,
+                center.1 + dy * distance - size / 2,
+                size,
+                size,
             );
         }
-        if let Ok(control) = GetDlgItem(Some(hwnd), SPEED_LABEL) {
-            let _ = MoveWindow(control, px(8.0), px(136.0), px(176.0), px(26.0), true);
+        if let Ok(hint) = GetDlgItem(Some(hwnd), PAD_HINT) {
+            let width = theme.text_width(hint).min(right - left);
+            place(PAD_HINT, center.0 - width / 2, px(466), width, px(18));
         }
-        if let Ok(control) = GetDlgItem(Some(hwnd), SPEED_SLIDER) {
-            let _ = MoveWindow(
-                control,
-                px(188.0),
-                px(132.0),
-                (width - px(180.0)).max(1),
-                px(32.0),
-                true,
-            );
-        }
-        if let Ok(control) = GetDlgItem(Some(hwnd), SPEED_HINT) {
-            let _ = MoveWindow(control, px(8.0), px(166.0), width, px(26.0), true);
-        }
-        if let Ok(control) = GetDlgItem(Some(hwnd), DETAILS) {
-            let _ = MoveWindow(
-                control,
-                px(8.0),
-                px(228.0),
-                width,
-                (rect.bottom - px(236.0)).max(1),
-                true,
-            );
-        }
-        if let Ok(control) = GetDlgItem(Some(hwnd), TARGETS) {
-            let _ = MoveWindow(control, px(8.0), px(196.0), width, px(180.0), true);
-        }
+
+        let top = px(SPEED_CARD.0);
+        place(
+            SPEED_LABEL,
+            inner,
+            top + px(10),
+            inner_width - px(60),
+            px(20),
+        );
+        place(SPEED_VALUE, right - px(74), top + px(8), px(60), px(24));
+        // The track starts a little inside the slider, so move it out to line up.
+        place(
+            SPEED_SLIDER,
+            inner - px(6),
+            top + px(36),
+            inner_width + px(12),
+            px(24),
+        );
+        place(SPEED_HINT, inner, top + px(66), inner_width, px(18));
+
+        place(
+            DETAILS_TITLE,
+            left + px(2),
+            px(DETAILS_TOP),
+            right - left,
+            px(20),
+        );
+        let card = details_card(&theme, &client);
+        place(
+            DETAILS,
+            inner,
+            card.top - client.top + px(8),
+            card.right - inner - px(4),
+            card.bottom - card.top - px(16),
+        );
+        let _ = InvalidateRect(Some(hwnd), None, true);
     }
+}
+fn details_card(theme: &theme::Theme, client: &RECT) -> RECT {
+    let top = client.top + theme.px(DETAILS_TOP + 26);
+    RECT {
+        left: theme.px(16),
+        top,
+        right: client.right - theme.px(16),
+        bottom: client.bottom - theme.px(16),
+    }
+}
+fn paint(hwnd: HWND, dc: HDC, ready: bool) {
+    let theme = theme::current(hwnd);
+    let px = |n| theme.px(n);
+    let client = content(hwnd, &theme);
+    let y = |n| client.top + px(n);
+    let card = |(top, bottom)| {
+        theme.card(RECT {
+            left: px(16),
+            top: y(top),
+            right: client.right - px(16),
+            bottom: y(bottom),
+        })
+    };
+    let disc = |radius, fill, line| Shape::Disc {
+        x: client.right / 2,
+        y: y(PAD_CENTER),
+        radius: px(radius),
+        fill,
+        line,
+    };
+    shapes::draw(
+        dc,
+        client,
+        theme.background,
+        &[
+            card(STATUS_CARD),
+            theme.divider(px(30), client.right - px(16), y(DIVIDER)),
+            Shape::Disc {
+                x: px(35),
+                y: y(STATUS_CARD.0 + 22),
+                radius: px(5),
+                fill: if ready { theme.ready } else { theme.muted },
+                line: None,
+            },
+            disc(PAD_OUTER, theme.surface, Some(theme.border)),
+            disc(PAD_INNER, theme.well, None),
+            card(SPEED_CARD),
+            theme.card(details_card(&theme, &client)),
+        ],
+    );
 }
 fn stop_panel(hwnd: HWND, context: &PanelContext) {
     context.mailbox.release_gui(None);
@@ -593,15 +810,15 @@ fn refresh_gui(hwnd: HWND, context: &PanelContext) {
             .filter(|pipe| context.mailbox.bridge_current(pipe.generation))
             .map(Bridge::label);
         let status = if armed {
-            "GUI armed. Watch the iPhone pointer. Ctrl+Alt+Q releases."
+            "Pad armed. Watch the iPhone pointer. Ctrl+Alt+Q releases."
         } else if let Some(notice) = context.notice.get() {
             notice
         } else if available && !context.live.get() {
-            "GUI released. Connect video to enable Arm Bridge."
+            "Arm the pad to move and click. The bridge also needs the iPhone picture."
         } else if available {
-            "GUI released. Arm to use relative movement and click."
+            "Arm the pad to move and click, or arm the bridge for a local agent."
         } else {
-            "GUI control requires Bluetooth Ready and this window in front."
+            "To arm, connect Bluetooth and keep this window in front."
         };
         let text = if let Some(label) = &bridge {
             label.clone()
@@ -648,9 +865,37 @@ unsafe extern "system" fn panel_proc(
         else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
+        if msg == WM_ERASEBKGND {
+            paint(hwnd, HDC(wparam.0 as *mut c_void), context.ready.get());
+            return LRESULT(1);
+        }
+        if let Some(result) = theme::paint_message(hwnd, msg, wparam, lparam) {
+            return result;
+        }
         match msg {
+            WM_THEMECHANGED | WM_SETTINGCHANGE => {
+                theme::refresh(hwnd);
+                layout(hwnd);
+                return LRESULT(0);
+            }
             WM_SIZE => {
                 layout(hwnd);
+                return LRESULT(0);
+            }
+            WM_VSCROLL => {
+                crate::settings_window::scroll(hwnd, (wparam.0 & 0xffff) as i32, 0);
+                layout(hwnd);
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let steps = i32::from((wparam.0 >> 16) as u16 as i16);
+                let distance = -steps * theme::current(hwnd).px(48) / 120;
+                crate::settings_window::scroll(hwnd, -1, distance);
+                layout(hwnd);
+                return LRESULT(0);
+            }
+            WM_EXITSIZEMOVE => {
+                companion::dropped(hwnd);
                 return LRESULT(0);
             }
             WM_CLOSE => {
@@ -689,6 +934,7 @@ unsafe extern "system" fn panel_proc(
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
+                theme::refresh(hwnd);
                 let bounds = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
                     hwnd,
@@ -703,9 +949,9 @@ unsafe extern "system" fn panel_proc(
                 return LRESULT(0);
             }
             WM_GETMINMAXINFO => {
-                let scale = GetDpiForWindow(hwnd).max(96) as i32;
+                let scale = theme::dpi(hwnd) as i32;
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
-                info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(500 * scale / 96);
+                info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(380 * scale / 96);
                 info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(360 * scale / 96);
                 return LRESULT(0);
             }
@@ -716,10 +962,8 @@ unsafe extern "system" fn panel_proc(
                     let percent = SendMessageW(slider, TBM_GETPOS, None, None)
                         .0
                         .clamp(MIN_POINTER_SPEED as isize, MAX_POINTER_SPEED as isize);
-                    if let Ok(label) = GetDlgItem(Some(hwnd), SPEED_LABEL) {
-                        let caption =
-                            wide(&format!("{}: {percent}%", crate::i18n::tr("Mouse speed")));
-                        let _ = SetWindowTextW(label, PCWSTR(caption.as_ptr()));
+                    if let Ok(value) = GetDlgItem(Some(hwnd), SPEED_VALUE) {
+                        set_text(value, &format!("{percent}%"));
                     }
                     let _ = PostMessageW(
                         Some(context.owner),
@@ -737,27 +981,13 @@ unsafe extern "system" fn panel_proc(
                     && let Ok(targets) = GetDlgItem(Some(hwnd), TARGETS)
                     && targets.0 as isize == lparam.0
                 {
-                    let index = SendMessageW(targets, CB_GETCURSEL, None, None);
-                    if index.0 >= 0 {
-                        let index = WPARAM(index.0 as usize);
-                        let len = SendMessageW(targets, CB_GETLBTEXTLEN, Some(index), None).0;
-                        if len > 0 {
-                            // Both reads are synchronous on this UI thread. Capture
-                            // the displayed ID before a new subscriber list arrives.
-                            let mut id = vec![0u16; len as usize + 1];
-                            let copied = SendMessageW(
-                                targets,
-                                CB_GETLBTEXT,
-                                Some(index),
-                                Some(LPARAM(id.as_mut_ptr() as isize)),
-                            )
-                            .0;
-                            if copied == len
-                                && let Ok(id) = String::from_utf16(&id[..len as usize])
-                            {
-                                context.mailbox.select_target(id);
-                            }
-                        }
+                    // The list and these IDs change together on this UI thread.
+                    let index = SendMessageW(targets, CB_GETCURSEL, None, None).0;
+                    let id = usize::try_from(index)
+                        .ok()
+                        .and_then(|index| context.clients.borrow().get(index).cloned());
+                    if let Some(id) = id {
+                        context.mailbox.select_target(id);
                     }
                 } else if GetForegroundWindow() == hwnd
                     && IsWindowVisible(hwnd).as_bool()
@@ -800,5 +1030,32 @@ unsafe extern "system" fn panel_proc(
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn target_names_hide_addresses_and_number_equal_names() {
+        let mut seen = imirror_input_ble::Observation::default();
+        for (id, name) in [("le-1", "iPhone"), ("le-2", "iPhone"), ("le-3", "iPad")] {
+            let peer = imirror_input_ble::Peer {
+                id: id.into(),
+                name: name.into(),
+                paired: Some(true),
+            };
+            seen.connected_le.insert(id.into(), peer);
+        }
+        let ids = ["le-1", "le-2", "le-3", "le-4"].map(String::from);
+        let names: Vec<_> = target_names(&ids, &seen)
+            .into_iter()
+            .map(|(id, name)| {
+                assert!(ids.contains(&id));
+                name
+            })
+            .collect();
+        // An unknown subscriber stays identifiable.
+        assert_eq!(names, ["iPhone (1)", "iPhone (2)", "iPad", "le-4"]);
     }
 }

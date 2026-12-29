@@ -32,6 +32,7 @@ There is **no packaged download yet**. [Build it from source](docs/BUILDING.md).
   of 10 Home Screen targets, against 3 of 10 before. Moving pages can still
   defeat it. See [visual pointer correction](docs/BUILDING.md#experimental-visual-pointer-correction).
 - **A clear message** when an armed Bridge is what blocks your own mouse.
+- **Side panels.** Settings and Diagnostics open beside the mirror and move with it.
 
 Swipe and typing worked on one real iPhone on 29 December 2026: swiping left,
 right and down on the Home Screen, then typing, Backspace and Escape in search.

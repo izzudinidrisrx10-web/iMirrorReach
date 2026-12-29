@@ -1,6 +1,6 @@
 //! Pinned Fluent SVGs parsed by Windows once into device-independent vector geometry.
 //! Only icon rendering uses this factory/DC target; the video D3D device is never accessed.
-use crate::toolbar::Icon;
+use crate::{shapes::Shape, toolbar::Icon};
 use std::{cell::RefCell, time::Instant};
 use windows::{
     Win32::{
@@ -39,6 +39,7 @@ struct Cache {
     factory: ID2D1Factory1,
     paths: Vec<ID2D1PathGeometry1>,
     target: Option<Target>,
+    round: ID2D1StrokeStyle1,
     load_us: f64,
     segments: u32,
 }
@@ -96,10 +97,19 @@ impl Cache {
                 paths.push(geometry);
             }
             let target = Some(Target::new(&factory)?);
+            let round = factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?;
             Ok(Self {
                 factory,
                 paths,
                 target,
+                round,
                 load_us: started.elapsed().as_secs_f64() * 1e6,
                 segments,
             })
@@ -154,6 +164,98 @@ impl Cache {
             .as_ref()
             .is_err_and(|e| e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET)
         {
+            self.target = None;
+        }
+        result
+    }
+    fn shapes(&mut self, dc: HDC, bounds: RECT, ground: COLORREF, shapes: &[Shape]) -> Result<()> {
+        if self.target.is_none() {
+            self.target = Some(Target::new(&self.factory)?);
+        }
+        let target = self
+            .target
+            .as_ref()
+            .ok_or_else(|| invalid("No shape drawing target"))?;
+        let (dc_target, brush) = (&target.dc, &target.brush);
+        let x = |v: i32| (v - bounds.left) as f32;
+        let y = |v: i32| (v - bounds.top) as f32;
+        // SAFETY: As for icons: the caller's live paint DC, retained resources and
+        // no access to the video device.
+        let result = unsafe {
+            dc_target.BindDC(dc, &bounds)?;
+            dc_target.BeginDraw();
+            let mut transform = Default::default();
+            dc_target.GetTransform(&mut transform);
+            (transform.M11, transform.M22) = (1.0, 1.0);
+            (transform.M12, transform.M21) = (0.0, 0.0);
+            (transform.M31, transform.M32) = (0.0, 0.0);
+            dc_target.SetTransform(&transform);
+            dc_target.Clear(Some(&color(ground)));
+            for shape in shapes {
+                match *shape {
+                    Shape::Box {
+                        rect,
+                        radius,
+                        fill,
+                        line,
+                    } => {
+                        // Half-pixel inset keeps a one-pixel outline sharp.
+                        let inset = if line.is_some() { 0.5 } else { 0.0 };
+                        let round = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: x(rect.left) + inset,
+                                top: y(rect.top) + inset,
+                                right: x(rect.right) - inset,
+                                bottom: y(rect.bottom) - inset,
+                            },
+                            radiusX: radius as f32,
+                            radiusY: radius as f32,
+                        };
+                        brush.SetColor(&color(fill));
+                        dc_target.FillRoundedRectangle(&round, brush);
+                        if let Some(line) = line {
+                            brush.SetColor(&color(line));
+                            dc_target.DrawRoundedRectangle(&round, brush, 1.0, None);
+                        }
+                    }
+                    Shape::Disc {
+                        x: cx,
+                        y: cy,
+                        radius,
+                        fill,
+                        line,
+                    } => {
+                        let mut disc = D2D1_ELLIPSE {
+                            radiusX: radius as f32,
+                            radiusY: radius as f32,
+                            ..Default::default()
+                        };
+                        (disc.point.X, disc.point.Y) = (x(cx), y(cy));
+                        brush.SetColor(&color(fill));
+                        dc_target.FillEllipse(&disc, brush);
+                        if let Some(line) = line {
+                            brush.SetColor(&color(line));
+                            dc_target.DrawEllipse(&disc, brush, 1.0, None);
+                        }
+                    }
+                    Shape::Line {
+                        from,
+                        to,
+                        width,
+                        color: paint,
+                    } => {
+                        let mut ends = [D2D1_ELLIPSE::default().point; 2];
+                        for (end, point) in ends.iter_mut().zip([from, to]) {
+                            (end.X, end.Y) = (x(point.x), y(point.y));
+                        }
+                        brush.SetColor(&color(paint));
+                        dc_target.DrawLine(ends[0], ends[1], brush, width as f32, &self.round);
+                    }
+                }
+            }
+            dc_target.EndDraw(None, None)
+        };
+        if result.is_err() {
             self.target = None;
         }
         result
@@ -235,6 +337,14 @@ pub fn draw(
         Some(Ok(cache)) => cache.draw(icon, dc, bounds, size, foreground, background),
         Some(Err(e)) => Err(e.clone()),
         None => Err(invalid("Icon cache unavailable")),
+    })
+}
+pub fn shapes(dc: HDC, bounds: RECT, ground: COLORREF, shapes: &[Shape]) -> Result<()> {
+    initialize()?;
+    CACHE.with_borrow_mut(|slot| match slot.as_mut() {
+        Some(Ok(cache)) => cache.shapes(dc, bounds, ground, shapes),
+        Some(Err(e)) => Err(e.clone()),
+        None => Err(invalid("Shape cache unavailable")),
     })
 }
 fn private_bytes() -> Result<usize> {

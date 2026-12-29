@@ -107,11 +107,12 @@ from Windows. Sensitivity changes movement distance, not Bluetooth latency.
 With Bluetooth Mouse **Ready**, press **Ctrl+Alt+Q** if the video has captured
 the mouse. Open **Settings → Advanced → Diagnostics** and place that window
 beside the video so you can see both. Check the selected Bluetooth subscriber
-and click **Arm GUI Control** yourself before handing the desktop to an agent.
+and click **Arm pad** yourself before handing the desktop to an agent.
 
-Use ordinary Windows clicks on **Fine** (8 HID counts) or **Coarse** (40 HID
-counts) direction buttons. After each step, check the AssistiveTouch pointer
-on the phone or in the mirror if it is visible there. **Left Click** clicks
+Use ordinary Windows clicks on the pad's arrows: the inner ring moves 8 HID
+counts, the outer ring 40. Point at an arrow to see its name (**Fine** or
+**Coarse**). After each step, check the AssistiveTouch pointer
+on the phone or in the mirror if it is visible there. The button in the middle clicks
 at the iPhone pointer's current location. The controls
 use fixed relative steps, and iOS determines the resulting distance. The
 mirror's Windows coordinates do not map to phone touch targets. Use physical
@@ -129,7 +130,7 @@ before accepting input again on a fresh Bluetooth subscription.
 
 After you select a Bluetooth subscriber, both input modes wait for that
 subscriber to become ready. If it is unavailable, reconnect it or select
-another subscriber in Diagnostics. Arm GUI control again after the switch.
+another subscriber under **Send control to** in Diagnostics. Arm the pad again after the switch.
 
 ### Local Control Bridge (Windows Named Pipe)
 
@@ -139,7 +140,7 @@ another subscriber in Diagnostics. Arm GUI control again after the switch.
    AirPlay player does not provide video to this bridge. If using the session
    client, start it in the background before arming to avoid focus changes.
    Open **Settings → Advanced → Diagnostics** beside the mirror. Click
-   **Arm Bridge (BG)** yourself. This lets the bridge continue when focus
+   **Arm bridge** yourself. This lets the bridge continue when focus
    changes. Keep Diagnostics open and the mirrored video visible while
    aiming. The label shows the server PID and a temporary key. Do not share
    screenshots of the key.
@@ -176,6 +177,13 @@ may read the on-screen key. No HTTP listener or remote pipe access is enabled.
 Fit shows the entire image. 1:1 uses one source pixel per display pixel. Fill
 can crop the image edges. Changing connection mode disconnects the active
 session. Changes save automatically; Done closes Settings.
+
+Settings opens on the right of the mirror and Diagnostics on the left. Both take the
+mirror's height and move
+with it. If there is no room, a single panel uses the other side; otherwise the
+mirror moves over just enough. Drag a panel away to separate it, and drop it next
+to the mirror to attach it again. On a screen too narrow for them, panels overlap
+the mirror but stay on screen.
 
 ## Wireless
 

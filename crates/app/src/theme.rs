@@ -1,9 +1,10 @@
 //! Small native styling layer. Standard BUTTON semantics remain available to accessibility.
+use crate::shapes::{self, Shape};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use windows::{
     UI::ViewManagement::{UIColorType, UISettings},
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{Dwm::*, Gdi::*},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -15,6 +16,29 @@ use windows::{
         },
     },
 };
+/// Flags in a control's user data, above the visual state, text role and icon bits.
+/// The control sits on a card, not on the window background.
+pub const ON_CARD: isize = 1 << 16;
+/// A full-width button inside a card, with its text on the left.
+pub const ROW: isize = 1 << 17;
+/// A row that opens another window; it ends in a chevron.
+pub const OPENS: isize = 1 << 18;
+/// Pointer pad: 1 to 4 near, 5 to 8 far (left, up, down, right), 9 click.
+pub const PAD_SHIFT: isize = 20;
+const TEXT_ROLE: isize = 15;
+fn flags(window: HWND) -> isize {
+    // SAFETY: Read-only user data of a control created by this app.
+    unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) }
+}
+pub fn is_row(window: HWND) -> bool {
+    flags(window) & ROW != 0
+}
+pub fn add_flags(window: HWND, extra: isize) {
+    // SAFETY: Scalar user data of a control created by this app.
+    unsafe {
+        SetWindowLongPtrW(window, GWLP_USERDATA, flags(window) | extra);
+    }
+}
 thread_local! {static THEMES:RefCell<BTreeMap<usize,Rc<Theme>>>=const{RefCell::new(BTreeMap::new())};}
 pub fn current(window: HWND) -> Rc<Theme> {
     if let Some(theme) = THEMES.with(|themes| themes.borrow().get(&(window.0 as usize)).cloned()) {
@@ -68,17 +92,36 @@ pub fn dpi(window: HWND) -> u32 {
     // SAFETY: Read-only DPI query; early creation may return zero.
     unsafe { GetDpiForWindow(window) }.max(96)
 }
+/// Native scroll bars follow the dark palette where this Windows version can.
+fn scroll_bars(window: HWND, theme: &Theme) {
+    let name = if theme.dark && !theme.high_contrast {
+        windows::core::w!("DarkMode_Explorer")
+    } else {
+        windows::core::w!("Explorer")
+    };
+    // SAFETY: Visual style name only, for a live app window; unknown names are ignored.
+    unsafe {
+        let _ = SetWindowTheme(window, name, None);
+    }
+}
 unsafe extern "system" fn font_child(window: HWND, font: LPARAM) -> windows::core::BOOL {
     // SAFETY: EnumChildWindows supplies live child handles; the theme retains the font.
     unsafe {
         let theme = &*(font.0 as *const Theme);
         let mut class = [0u16; 20];
         let n = GetClassNameW(window, &mut class).max(0) as usize;
-        let style = if String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("Static") {
-            GetWindowLongPtrW(window, GWLP_USERDATA)
+        let class = String::from_utf16_lossy(&class[..n]);
+        let style = if ["Static", "Edit"]
+            .iter()
+            .any(|c| class.eq_ignore_ascii_case(c))
+        {
+            flags(window) & TEXT_ROLE
         } else {
             0
         };
+        if class.eq_ignore_ascii_case("Edit") {
+            scroll_bars(window, theme);
+        }
         let selected = match style {
             1 => theme.heading,
             2 => theme.small,
@@ -105,6 +148,163 @@ pub fn style_button(window: HWND) {
         let _ = SetWindowSubclass(window, Some(button_proc), 1, 0);
     }
 }
+pub fn style_slider(window: HWND) {
+    // SAFETY: This subclass only widens repaints; input stays with the native slider.
+    unsafe {
+        let _ = SetWindowSubclass(window, Some(slider_proc), 3, 0);
+    }
+}
+unsafe extern "system" fn slider_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: Registered subclass of our own slider; every message reaches it.
+    unsafe {
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(window, Some(slider_proc), 3);
+        }
+        // CommCtrl.h defines TBM_GETPOS as WM_USER.
+        let before = DefSubclassProc(window, WM_USER, WPARAM(0), LPARAM(0));
+        let result = DefSubclassProc(window, message, wparam, lparam);
+        // The native slider repaints only its own thumb, which is smaller than ours.
+        if message != WM_USER
+            && message != WM_NCDESTROY
+            && DefSubclassProc(window, WM_USER, WPARAM(0), LPARAM(0)) != before
+        {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+        result
+    }
+}
+pub fn style_combo(window: HWND) {
+    // SAFETY: This subclass only paints the closed list; the native control keeps
+    // its keyboard, mouse, drop-down and accessibility behavior.
+    unsafe {
+        let _ = SetWindowSubclass(window, Some(combo_proc), 2, 0);
+    }
+}
+unsafe extern "system" fn combo_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: Registered subclass of our own combo box. Paint calls are paired and
+    // every other message reaches the native procedure.
+    unsafe {
+        match message {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PRINTCLIENT => {
+                draw_closed_combo(window, HDC(wparam.0 as *mut _));
+                return LRESULT(0);
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(window, &mut paint);
+                draw_closed_combo(window, dc);
+                let _ = EndPaint(window, &paint);
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(window, Some(combo_proc), 2);
+            }
+            _ => {}
+        }
+        let result = DefSubclassProc(window, message, wparam, lparam);
+        // The native control may draw its own frame directly on these.
+        if matches!(
+            message,
+            WM_SETFOCUS
+                | WM_KILLFOCUS
+                | WM_ENABLE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_MOUSELEAVE
+                | WM_CAPTURECHANGED
+                | CB_SETCURSEL
+                | CB_RESETCONTENT
+                | CB_ADDSTRING
+        ) {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+        result
+    }
+}
+fn draw_closed_combo(window: HWND, dc: HDC) {
+    // SAFETY: Read-only queries of our own control and its top-level window.
+    let (theme, bounds, focused, index) = unsafe {
+        let mut bounds = RECT::default();
+        let _ = GetClientRect(window, &mut bounds);
+        (
+            current(GetAncestor(window, GA_ROOT)),
+            bounds,
+            windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == window,
+            SendMessageW(window, CB_GETCURSEL, None, None).0,
+        )
+    };
+    let middle = (bounds.top + bounds.bottom) / 2;
+    let mut marks = vec![theme.field(bounds)];
+    marks.extend(shapes::chevron(
+        bounds.right - theme.px(16),
+        middle,
+        (0, 1),
+        theme.px(5),
+        theme.px(2),
+        theme.muted,
+    ));
+    shapes::draw(dc, bounds, theme.ground(window), &marks);
+    let (mut text, color) = match combo_text(window, index) {
+        Some(text) => (text, theme.text),
+        None => (
+            crate::i18n::tr("No iPhone detected")
+                .encode_utf16()
+                .collect(),
+            theme.muted,
+        ),
+    };
+    let mut rect = RECT {
+        left: bounds.left + theme.px(10),
+        right: bounds.right - theme.px(30),
+        ..bounds
+    };
+    // SAFETY: Live paint DC and a font retained by the theme.
+    unsafe {
+        let old = SelectObject(dc, theme.font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color);
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+    }
+    if focused && crate::ui_input::keyboard_focus_visible() {
+        theme.focus_outline(dc, &bounds, theme.text);
+    }
+}
+/// The text of one list entry, or nothing when the list has no such entry.
+fn combo_text(window: HWND, index: isize) -> Option<Vec<u16>> {
+    let index = WPARAM(usize::try_from(index).ok()?);
+    // SAFETY: The buffer holds the length the control reports plus its terminator;
+    // both messages are synchronous on the control's own thread.
+    unsafe {
+        let length = SendMessageW(window, CB_GETLBTEXTLEN, Some(index), None).0;
+        let mut text = vec![0u16; usize::try_from(length).ok()? + 1];
+        let target = LPARAM(text.as_mut_ptr() as isize);
+        let copied = SendMessageW(window, CB_GETLBTEXT, Some(index), Some(target)).0;
+        text.truncate(usize::try_from(copied).ok()?);
+        // DrawTextW must not receive an empty, unallocated buffer.
+        (!text.is_empty()).then_some(text)
+    }
+}
 pub fn set_active(window: HWND, active: bool) {
     // SAFETY: GWLP_USERDATA belongs to the buttons created by iMirrorReach.
     unsafe {
@@ -126,6 +326,12 @@ unsafe extern "system" fn button_proc(
 ) -> LRESULT {
     // SAFETY: This is a registered subclass of our BUTTON control; call DefSubclassProc for native behavior.
     unsafe {
+        // Owner-drawn buttons would report every second quick click as a double-click.
+        let message = if message == WM_LBUTTONDBLCLK {
+            WM_LBUTTONDOWN
+        } else {
+            message
+        };
         match message {
             WM_MOUSEACTIVATE | WM_LBUTTONDOWN => {
                 crate::ui_input::modality(false);
@@ -233,11 +439,16 @@ pub fn paint_message(
                 let n = GetClassNameW(child, &mut class).max(0) as usize;
                 let secondary = message == WM_CTLCOLORSTATIC
                     && String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("Static")
-                    && GetWindowLongPtrW(child, GWLP_USERDATA) == 2;
+                    && flags(child) & TEXT_ROLE == 2;
+                let ground = if message == WM_CTLCOLORLISTBOX {
+                    theme.surface
+                } else {
+                    theme.ground(child)
+                };
                 SetTextColor(dc, if secondary { theme.muted } else { theme.text });
-                SetBkColor(dc, theme.background);
+                SetBkColor(dc, ground);
                 SetBkMode(dc, TRANSPARENT);
-                Some(LRESULT(theme.brush.0 as isize))
+                Some(LRESULT(theme.fill(ground).0 as isize))
             }
         }
     }
@@ -275,43 +486,50 @@ fn custom_draw(parent: HWND, lparam: LPARAM) -> Option<LRESULT> {
                 None,
                 Some(LPARAM((&mut thumb as *mut RECT) as isize)),
             );
-            FillRect(draw.hdc, &client, appearance.brush);
-            let middle = (thumb.top + thumb.bottom) / 2;
-            let half = appearance.px(1).max(1);
-            let old_pen = SelectObject(draw.hdc, GetStockObject(NULL_PEN));
-            let old_brush = SelectObject(draw.hdc, appearance.fill(appearance.border).into());
-            let _ = RoundRect(
-                draw.hdc,
-                channel.left,
-                middle - half,
-                channel.right,
-                middle + half,
-                half * 2,
-                half * 2,
-            );
             let enabled =
                 windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(window).as_bool();
-            SelectObject(
-                draw.hdc,
-                appearance
-                    .fill(if enabled {
-                        appearance.accent
-                    } else {
-                        appearance.muted
-                    })
-                    .into(),
-            );
+            let accent = if enabled {
+                appearance.accent
+            } else {
+                appearance.muted
+            };
+            let middle = (client.top + client.bottom) / 2;
             let center = (thumb.left + thumb.right) / 2;
-            let radius = appearance.px(5).max(2);
-            let _ = Ellipse(
+            let half = appearance.px(2).max(1);
+            let bar = |left, right, fill| Shape::Box {
+                rect: RECT {
+                    left,
+                    top: middle - half,
+                    right,
+                    bottom: middle + half,
+                },
+                radius: half,
+                fill,
+                line: None,
+            };
+            shapes::draw(
                 draw.hdc,
-                center - radius,
-                middle - radius,
-                center + radius,
-                middle + radius,
+                client,
+                appearance.ground(window),
+                &[
+                    bar(channel.left, channel.right, appearance.well),
+                    bar(channel.left, center, accent),
+                    Shape::Disc {
+                        x: center,
+                        y: middle,
+                        radius: appearance.px(8),
+                        fill: accent,
+                        line: None,
+                    },
+                    Shape::Disc {
+                        x: center,
+                        y: middle,
+                        radius: appearance.px(3),
+                        fill: appearance.accent_text,
+                        line: None,
+                    },
+                ],
             );
-            SelectObject(draw.hdc, old_brush);
-            SelectObject(draw.hdc, old_pen);
             if crate::ui_input::keyboard_focus_visible()
                 && windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == window
             {
@@ -329,7 +547,6 @@ fn custom_draw(parent: HWND, lparam: LPARAM) -> Option<LRESULT> {
         let appearance = current(parent);
         let mut rect = RECT::default();
         let _ = GetClientRect(window, &mut rect);
-        FillRect(draw.hdc, &rect, appearance.brush);
         let checked = SendMessageW(window, BM_GETCHECK, None, None).0 != 0;
         let disabled =
             !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(window).as_bool();
@@ -338,95 +555,81 @@ fn custom_draw(parent: HWND, lparam: LPARAM) -> Option<LRESULT> {
         } else {
             appearance.text
         };
-        let side = appearance.px(18);
-        let left = rect.left + appearance.px(2);
-        let top = rect.top + (rect.bottom - rect.top - side) / 2;
-        let fill = if checked {
-            appearance.accent
-        } else {
-            appearance.surface
-        };
-        let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(
-            PS_SOLID,
-            appearance.px(1).max(1),
+        let middle = (rect.top + rect.bottom) / 2;
+        let px = |n| appearance.px(n);
+        let mut marks = Vec::new();
+        let mark_width = if style == BS_AUTORADIOBUTTON as u32 {
+            // The chosen option is ticked, as in the iPhone's own Settings.
             if checked {
-                appearance.accent
-            } else {
-                foreground
-            },
-        );
-        let old_brush = SelectObject(draw.hdc, brush.into());
-        let old_pen = SelectObject(draw.hdc, pen.into());
-        if style == BS_AUTORADIOBUTTON as u32 {
-            let _ = Ellipse(draw.hdc, left, top, left + side, top + side);
-        } else {
-            let _ = RoundRect(
-                draw.hdc,
-                left,
-                top,
-                left + side,
-                top + side,
-                appearance.px(4),
-                appearance.px(4),
-            );
-        }
-        SelectObject(draw.hdc, old_brush);
-        SelectObject(draw.hdc, old_pen);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(pen.into());
-        if checked {
-            let mark = CreateSolidBrush(appearance.accent_text);
-            let pen = CreatePen(PS_SOLID, appearance.px(2).max(1), appearance.accent_text);
-            let old_brush = SelectObject(draw.hdc, mark.into());
-            let old_pen = SelectObject(draw.hdc, pen.into());
-            if style == BS_AUTORADIOBUTTON as u32 {
-                let inset = appearance.px(5);
-                let _ = Ellipse(
-                    draw.hdc,
-                    left + inset,
-                    top + inset,
-                    left + side - inset,
-                    top + side - inset,
-                );
-            } else {
-                let points = [
-                    windows::Win32::Foundation::POINT {
-                        x: left + appearance.px(4),
-                        y: top + appearance.px(9),
-                    },
-                    windows::Win32::Foundation::POINT {
-                        x: left + appearance.px(8),
-                        y: top + appearance.px(13),
-                    },
-                    windows::Win32::Foundation::POINT {
-                        x: left + appearance.px(14),
-                        y: top + appearance.px(5),
-                    },
-                ];
-                let _ = Polyline(draw.hdc, &points);
+                let right = rect.right - px(2);
+                let points = [(-15, 0), (-10, 5), (0, -6)].map(|(x, y)| POINT {
+                    x: right + px(x),
+                    y: middle + px(y),
+                });
+                let color = if disabled {
+                    appearance.muted
+                } else {
+                    appearance.accent
+                };
+                marks.extend([(0, 1), (1, 2)].map(|(from, to)| Shape::Line {
+                    from: points[from],
+                    to: points[to],
+                    width: px(2),
+                    color,
+                }));
             }
-            SelectObject(draw.hdc, old_brush);
-            SelectObject(draw.hdc, old_pen);
-            let _ = DeleteObject(mark.into());
-            let _ = DeleteObject(pen.into());
-        }
-        let mut text = [0u16; 200];
-        let count = GetWindowTextW(window, &mut text).max(0) as usize;
-        let mut text_rect = RECT {
-            left: left + side + appearance.px(8),
-            ..rect
+            px(24)
+        } else {
+            let (width, height) = (px(40), px(22));
+            let left = rect.right - width;
+            let top = middle - height / 2;
+            let knob = height / 2;
+            marks.push(Shape::Box {
+                rect: RECT {
+                    left,
+                    top,
+                    right: rect.right,
+                    bottom: top + height,
+                },
+                radius: knob,
+                fill: if checked {
+                    appearance.accent
+                } else {
+                    appearance.surface
+                },
+                line: Some(if checked {
+                    appearance.accent
+                } else {
+                    appearance.muted
+                }),
+            });
+            marks.push(Shape::Disc {
+                x: if checked {
+                    rect.right - knob
+                } else {
+                    left + knob
+                },
+                y: top + knob,
+                radius: knob - px(if checked { 4 } else { 5 }),
+                fill: if checked {
+                    appearance.accent_text
+                } else {
+                    appearance.muted
+                },
+                line: None,
+            });
+            width + px(8)
         };
-        let font = SelectObject(draw.hdc, appearance.font.into());
-        SetTextColor(draw.hdc, foreground);
-        SetBkMode(draw.hdc, TRANSPARENT);
-        DrawTextW(
+        shapes::draw(draw.hdc, rect, appearance.ground(window), &marks);
+        appearance.caption(
             draw.hdc,
-            &mut text[..count],
-            &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            window,
+            RECT {
+                right: rect.right - mark_width,
+                ..rect
+            },
+            foreground,
         );
-        SelectObject(draw.hdc, font);
         if crate::ui_input::keyboard_focus_visible()
             && windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == window
         {
@@ -444,14 +647,18 @@ pub struct Theme {
     pub muted: COLORREF,
     pub border: COLORREF,
     pub hover: COLORREF,
+    /// Recessed areas: tab strip, slider track and the inner pointer ring.
+    pub well: COLORREF,
     pub accent: COLORREF,
+    /// The iPhone can be controlled right now.
+    pub ready: COLORREF,
     pub accent_text: COLORREF,
     pub brush: HBRUSH,
     pub font: HFONT,
     pub heading: HFONT,
     pub small: HFONT,
     pub strong: HFONT,
-    soft_accent: COLORREF,
+    pub soft_accent: COLORREF,
     brushes: Vec<(COLORREF, HBRUSH)>,
     pens: Vec<(COLORREF, i32, HPEN)>,
     pub dpi: u32,
@@ -519,23 +726,23 @@ impl Theme {
                 };
                 if dark {
                     (
-                        rgb(32, 32, 32),
-                        rgb(43, 43, 43),
-                        rgb(245, 245, 245),
-                        rgb(180, 180, 180),
-                        rgb(68, 68, 68),
-                        rgb(58, 58, 58),
+                        rgb(28, 29, 32),
+                        rgb(42, 43, 47),
+                        rgb(244, 245, 247),
+                        rgb(172, 175, 182),
+                        rgb(62, 64, 70),
+                        rgb(54, 56, 61),
                         accent,
                         accent_text,
                     )
                 } else {
                     (
-                        rgb(249, 249, 249),
+                        rgb(242, 243, 246),
                         rgb(255, 255, 255),
-                        rgb(26, 26, 26),
-                        rgb(96, 96, 96),
-                        rgb(221, 221, 221),
-                        rgb(238, 238, 238),
+                        rgb(24, 26, 31),
+                        rgb(91, 95, 104),
+                        rgb(222, 224, 230),
+                        rgb(234, 236, 241),
                         accent,
                         accent_text,
                     )
@@ -552,6 +759,20 @@ impl Theme {
         } else {
             COLORREF(mix(0) | (mix(8) << 8) | (mix(16) << 16))
         };
+        let well = if high_contrast {
+            surface
+        } else if dark {
+            rgb(18, 19, 21)
+        } else {
+            rgb(227, 229, 235)
+        };
+        let ready = if high_contrast {
+            accent
+        } else if dark {
+            rgb(84, 200, 130)
+        } else {
+            rgb(24, 138, 74)
+        };
         let colors = [
             background,
             surface,
@@ -562,6 +783,7 @@ impl Theme {
             accent,
             accent_text,
             soft_accent,
+            well,
         ];
         let mut brushes = Vec::new();
         let mut pens = Vec::new();
@@ -588,6 +810,8 @@ impl Theme {
             muted,
             border,
             hover,
+            well,
+            ready,
             accent,
             accent_text,
             brush,
@@ -610,6 +834,189 @@ impl Theme {
             .find(|(c, _)| *c == color)
             .map(|(_, b)| *b)
             .unwrap_or(self.brush)
+    }
+    /// The colour directly behind a control.
+    pub fn ground(&self, control: HWND) -> COLORREF {
+        if flags(control) & ON_CARD != 0 {
+            self.surface
+        } else {
+            self.background
+        }
+    }
+    pub fn card(&self, rect: RECT) -> Shape {
+        Shape::Box {
+            rect,
+            radius: if self.high_contrast { 0 } else { self.px(10) },
+            fill: self.surface,
+            line: Some(self.border),
+        }
+    }
+    /// The frame of a text field or list inside a card.
+    pub fn field(&self, rect: RECT) -> Shape {
+        Shape::Box {
+            rect,
+            radius: if self.high_contrast { 0 } else { self.px(7) },
+            fill: self.background,
+            line: Some(self.border),
+        }
+    }
+    pub fn divider(&self, left: i32, right: i32, y: i32) -> Shape {
+        Shape::Box {
+            rect: RECT {
+                left,
+                top: y,
+                right: right - 1,
+                bottom: y + 1,
+            },
+            radius: 0,
+            fill: self.border,
+            line: None,
+        }
+    }
+    /// Size of a control's text in its own font, wrapped at `width` if given.
+    fn text_size(&self, control: HWND, width: Option<i32>) -> (i32, i32) {
+        let mut buffer = [0u16; 512];
+        // SAFETY: Fixed writable buffer. The DC is restored and released; the font
+        // belongs to the retained theme.
+        unsafe {
+            let count = GetWindowTextW(control, &mut buffer).max(0) as usize;
+            if count == 0 {
+                return (0, 0);
+            }
+            let font = match flags(control) & TEXT_ROLE {
+                2 => self.small,
+                0 => self.font,
+                _ => self.strong,
+            };
+            let dc = GetDC(Some(control));
+            let old = SelectObject(dc, font.into());
+            let mut rect = RECT {
+                right: width.unwrap_or(0),
+                ..Default::default()
+            };
+            let wrap = if width.is_some() {
+                DT_WORDBREAK
+            } else {
+                DT_SINGLELINE
+            };
+            DrawTextW(
+                dc,
+                &mut buffer[..count],
+                &mut rect,
+                DT_CALCRECT | DT_NOPREFIX | wrap,
+            );
+            SelectObject(dc, old);
+            ReleaseDC(Some(control), dc);
+            (rect.right, rect.bottom)
+        }
+    }
+    pub fn text_width(&self, control: HWND) -> i32 {
+        self.text_size(control, None).0
+    }
+    pub fn text_height(&self, control: HWND, width: i32) -> i32 {
+        self.text_size(control, Some(width)).1
+    }
+    /// A control's own text, with an optional muted second line after a line break.
+    fn caption(&self, dc: HDC, control: HWND, rect: RECT, color: COLORREF) {
+        let mut buffer = [0u16; 260];
+        // SAFETY: Fixed writable buffer, live paint DC and fonts retained by Theme.
+        unsafe {
+            let count = GetWindowTextW(control, &mut buffer).max(0) as usize;
+            let mut lines = buffer[..count].split_mut(|c| *c == 10);
+            let (first, second) = (lines.next(), lines.next());
+            SetBkMode(dc, TRANSPARENT);
+            let middle = (rect.top + rect.bottom) / 2;
+            let split = second.is_some();
+            for (text, font, color, top, bottom) in [
+                (
+                    first,
+                    self.font,
+                    color,
+                    if split {
+                        middle - self.px(20)
+                    } else {
+                        rect.top
+                    },
+                    if split { middle } else { rect.bottom },
+                ),
+                (second, self.small, self.muted, middle, middle + self.px(18)),
+            ] {
+                let Some(text) = text.filter(|t| !t.is_empty()) else {
+                    continue;
+                };
+                let old = SelectObject(dc, font.into());
+                SetTextColor(dc, color);
+                let mut line = RECT {
+                    top,
+                    bottom,
+                    ..rect
+                };
+                DrawTextW(
+                    dc,
+                    text,
+                    &mut line,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                SelectObject(dc, old);
+            }
+        }
+    }
+    /// Pointer-pad buttons: the glyph shows direction, one chevron near and two far.
+    fn draw_pad(&self, draw: &DRAWITEMSTRUCT, kind: isize, hover: bool) {
+        let r = draw.rcItem;
+        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let radius = (r.right - r.left) / 2 - 1;
+        let disabled = draw.itemState.0 & ODS_DISABLED.0 != 0;
+        let pressed = draw.itemState.0 & ODS_SELECTED.0 != 0;
+        let focused =
+            draw.itemState.0 & ODS_FOCUS.0 != 0 && crate::ui_input::keyboard_focus_visible();
+        let far = (5..=8).contains(&kind);
+        let ground = if far { self.surface } else { self.well };
+        let click = kind == 9;
+        let fill = match (disabled, click) {
+            (true, true) => self.surface,
+            (false, true) => self.accent,
+            (false, false) if pressed => self.border,
+            (false, false) if hover => self.hover,
+            _ => ground,
+        };
+        let ink = match (disabled, click) {
+            (true, _) => self.muted,
+            (false, true) => self.accent_text,
+            (false, false) => self.text,
+        };
+        let mut marks = vec![Shape::Disc {
+            x,
+            y,
+            radius,
+            fill,
+            line: focused.then_some(self.text),
+        }];
+        if !click {
+            let direction = [(-1, 0), (0, -1), (0, 1), (1, 0)][((kind - 1) % 4) as usize];
+            let offsets: &[i32] = if far { &[-3, 4] } else { &[0] };
+            for offset in offsets {
+                marks.extend(shapes::chevron(
+                    x + direction.0 * self.px(*offset),
+                    y + direction.1 * self.px(*offset),
+                    direction,
+                    self.px(6),
+                    self.px(2),
+                    ink,
+                ));
+            }
+        }
+        shapes::draw(draw.hDC, r, ground, &marks);
+        if click {
+            let _ = crate::svg_icons::draw(
+                crate::toolbar::Icon::Control,
+                draw.hDC,
+                r,
+                self.px(24),
+                ink,
+                fill,
+            );
+        }
     }
     fn stroke(&self, color: COLORREF, width: i32) -> HPEN {
         self.pens
@@ -683,35 +1090,33 @@ impl Theme {
             );
         }
     }
-    pub fn set_font(&self, window: HWND, heading: bool) {
-        // SAFETY: Owned font outlives the child control using it.
-        unsafe {
-            SendMessageW(
-                window,
-                WM_SETFONT,
-                Some(windows::Win32::Foundation::WPARAM(if heading {
-                    self.heading.0
-                } else {
-                    self.font.0
-                }
-                    as usize)),
-                Some(windows::Win32::Foundation::LPARAM(1)),
-            );
-        }
-    }
     pub fn draw_button(&self, draw: &DRAWITEMSTRUCT, active: bool, hover: bool) {
+        let bits = flags(draw.hwndItem);
+        let pad = (bits >> PAD_SHIFT) & 15;
+        if pad != 0 {
+            self.draw_pad(draw, pad, hover);
+            return;
+        }
         let icon = crate::toolbar::icon(draw.hwndItem);
-        // SAFETY: Userdata on an owned BUTTON contains only iMirrorReach's visual flags.
-        let captured = unsafe { GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA) } & 4 != 0;
-        // SAFETY: Bit 3 marks the native Settings navigation buttons.
-        let navigation = unsafe { GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA) } & 8 != 0;
+        let captured = bits & 4 != 0;
+        // Bit 3 marks the native Settings tabs.
+        let navigation = bits & 8 != 0;
+        let row = bits & ROW != 0;
         let disabled = draw.itemState.0 & ODS_DISABLED.0 != 0;
         let pressed = draw.itemState.0 & ODS_SELECTED.0 != 0;
         let focused =
             draw.itemState.0 & ODS_FOCUS.0 != 0 && crate::ui_input::keyboard_focus_visible();
-        let fill = if disabled {
-            self.background
-        } else if active && ((!navigation && icon.is_none()) || captured) {
+        let ground = if navigation {
+            self.well
+        } else {
+            self.ground(draw.hwndItem)
+        };
+        let filled = active && ((!navigation && icon.is_none()) || captured);
+        let fill = if navigation && active {
+            self.surface
+        } else if disabled {
+            ground
+        } else if filled {
             self.accent
         } else if pressed {
             self.border
@@ -719,54 +1124,66 @@ impl Theme {
             self.soft_accent
         } else if hover {
             self.hover
-        } else if icon.is_some() || navigation {
+        } else if icon.is_some() || navigation || row {
+            ground
+        } else if ground == self.surface {
             self.background
         } else {
             self.surface
         };
-        let foreground = if disabled {
+        let foreground = if disabled || (navigation && !active) {
             self.muted
-        } else if active && ((!navigation && icon.is_none()) || captured) {
+        } else if filled {
             self.accent_text
         } else {
             self.text
         };
+        // Plain buttons keep an outline; everything else is quiet until used.
+        let line = if self.high_contrast {
+            Some(self.border)
+        } else if active && icon.is_some() {
+            Some(self.accent)
+        } else if icon.is_none() && !navigation && !row && !filled {
+            Some(self.border)
+        } else {
+            None
+        };
+        let r = draw.rcItem;
+        let mut marks = vec![Shape::Box {
+            rect: r,
+            radius: if self.high_contrast { 0 } else { self.px(7) },
+            fill,
+            line,
+        }];
+        if bits & OPENS != 0 {
+            marks.extend(shapes::chevron(
+                r.right - self.px(12),
+                (r.top + r.bottom) / 2,
+                (1, 0),
+                self.px(5),
+                self.px(2),
+                self.muted,
+            ));
+        }
+        shapes::draw(draw.hDC, r, ground, &marks);
+        if row {
+            self.caption(
+                draw.hDC,
+                draw.hwndItem,
+                RECT {
+                    left: r.left + self.px(8),
+                    right: r.right - self.px(24),
+                    ..r
+                },
+                foreground,
+            );
+            if focused {
+                self.focus_outline(draw.hDC, &r, foreground);
+            }
+            return;
+        }
         // SAFETY: DRAWITEMSTRUCT supplies a valid HDC for this synchronous paint. All temporary objects are restored/deleted.
         unsafe {
-            FillRect(draw.hDC, &draw.rcItem, self.brush);
-            let brush = self.fill(fill);
-            let border = if navigation || (icon.is_some() && !active && !hover && !pressed) {
-                self.background
-            } else if active {
-                self.accent
-            } else {
-                self.border
-            };
-            let pen = self.stroke(border, self.px(1).max(1));
-            let old_brush = SelectObject(draw.hDC, brush.into());
-            let old_pen = SelectObject(draw.hDC, pen.into());
-            let r = draw.rcItem;
-            let radius = if self.high_contrast { 0 } else { self.px(6) };
-            let _ = RoundRect(
-                draw.hDC,
-                r.left,
-                r.top,
-                r.right - 1,
-                r.bottom - 1,
-                radius * 2,
-                radius * 2,
-            );
-            SelectObject(draw.hDC, old_brush);
-            SelectObject(draw.hDC, old_pen);
-            if navigation && active {
-                let marker = RECT {
-                    left: r.left + self.px(2),
-                    top: r.top + self.px(10),
-                    right: r.left + self.px(4),
-                    bottom: r.bottom - self.px(10),
-                };
-                FillRect(draw.hDC, &marker, self.fill(self.accent));
-            }
             if let Some(icon) = icon
                 && crate::svg_icons::draw(icon, draw.hDC, r, self.px(20), foreground, fill).is_ok()
             {
@@ -777,7 +1194,12 @@ impl Theme {
             }
             // Keep the native button's accessible text available if Windows
             // cannot create the SVG target. No mixed-family substitute icon.
-            let old_font = SelectObject(draw.hDC, self.font.into());
+            let font = if navigation && active {
+                self.strong
+            } else {
+                self.font
+            };
+            let old_font = SelectObject(draw.hDC, font.into());
             SetBkMode(draw.hDC, TRANSPARENT);
             SetTextColor(draw.hDC, foreground);
             let mut text = [0u16; 160];
@@ -796,8 +1218,8 @@ impl Theme {
         }
     }
     fn draw_combo(&self, draw: &DRAWITEMSTRUCT) {
-        // SAFETY: The native combo owns strings. Check each item's length before
-        // asking Windows to copy it into a fixed buffer; never overflow that buffer.
+        // SAFETY: Windows supplies a live DC for this synchronous paint; the selected
+        // font is restored before returning.
         unsafe {
             let selected = draw.itemState.0 & ODS_SELECTED.0 != 0;
             FillRect(
@@ -814,43 +1236,18 @@ impl Theme {
                     self.text
                 },
             );
+            let Some(mut text) = combo_text(draw.hwndItem, draw.itemID as i32 as isize) else {
+                return;
+            };
             let previous = SelectObject(draw.hDC, self.font.into());
-            let mut text = [0u16; 256];
-            let length = if draw.itemID == u32::MAX {
-                -1
-            } else {
-                SendMessageW(
-                    draw.hwndItem,
-                    CB_GETLBTEXTLEN,
-                    Some(WPARAM(draw.itemID as usize)),
-                    None,
-                )
-                .0
-            };
-            let count = if (0..256).contains(&length) {
-                SendMessageW(
-                    draw.hwndItem,
-                    CB_GETLBTEXT,
-                    Some(WPARAM(draw.itemID as usize)),
-                    Some(LPARAM(text.as_mut_ptr() as isize)),
-                )
-                .0
-                .clamp(0, 255) as usize
-            } else {
-                let placeholder = crate::i18n::tr("No iPhone detected");
-                for (to, c) in text.iter_mut().zip(placeholder.encode_utf16()) {
-                    *to = c;
-                }
-                placeholder.encode_utf16().count()
-            };
             let mut rect = draw.rcItem;
             rect.left += self.px(8);
             rect.right -= self.px(4);
             DrawTextW(
                 draw.hDC,
-                &mut text[..count],
+                &mut text,
                 &mut rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
             SelectObject(draw.hDC, previous);
             if crate::ui_input::keyboard_focus_visible() && draw.itemState.0 & ODS_FOCUS.0 != 0 {
@@ -889,19 +1286,47 @@ fn font(dpi: u32, pixels: i32, weight: i32) -> HFONT {
         lfQuality: CLEARTYPE_QUALITY,
         ..Default::default()
     };
-    let name = "Segoe UI Variable Text".encode_utf16().collect::<Vec<_>>();
-    data.lfFaceName[..name.len()].copy_from_slice(&name);
-    // SAFETY: LOGFONTW is fully initialized. GDI provides font substitution on systems without Segoe UI Variable.
-    unsafe {
-        let mut result = CreateFontIndirectW(&data);
-        if result.0.is_null() {
-            data.lfFaceName = [0; 32];
-            let fallback = "Segoe UI".encode_utf16().collect::<Vec<_>>();
-            data.lfFaceName[..fallback.len()].copy_from_slice(&fallback);
-            result = CreateFontIndirectW(&data);
+    // GDI silently substitutes an unrelated face for a missing font, so check what
+    // it chose. Segoe UI Variable exists only on Windows 11.
+    let mut face = |name: &str| {
+        data.lfFaceName = [0; 32];
+        for (to, unit) in data.lfFaceName.iter_mut().zip(name.encode_utf16()) {
+            *to = unit;
         }
-        result
+        // SAFETY: LOGFONTW is fully initialized. The screen DC is released and the
+        // font deselected before use elsewhere.
+        unsafe {
+            let font = CreateFontIndirectW(&data);
+            let dc = GetDC(None);
+            let old = SelectObject(dc, font.into());
+            let mut chosen = [0u16; 32];
+            let count = GetTextFaceW(dc, Some(&mut chosen)).max(0) as usize;
+            SelectObject(dc, old);
+            ReleaseDC(None, dc);
+            let chosen = String::from_utf16_lossy(&chosen[..count]);
+            (
+                font,
+                chosen.trim_end_matches('\0').eq_ignore_ascii_case(name),
+            )
+        }
+    };
+    // On Windows 10 the semibold weight is a separate family.
+    let names: &[&str] = if weight >= 600 {
+        &["Segoe UI Variable Text", "Segoe UI Semibold"]
+    } else {
+        &["Segoe UI Variable Text"]
+    };
+    for name in names {
+        let (font, available) = face(name);
+        if available {
+            return font;
+        }
+        // SAFETY: The rejected font is not selected into any DC.
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
     }
+    face("Segoe UI").0
 }
 impl Drop for Theme {
     fn drop(&mut self) {
@@ -918,5 +1343,71 @@ impl Drop for Theme {
                 let _ = DeleteObject((*pen).into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use windows::core::w;
+    thread_local! { static CLICKS: Cell<u32> = const { Cell::new(0) }; }
+    unsafe extern "system" fn parent(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_COMMAND && wparam.0 >> 16 == BN_CLICKED as usize {
+            CLICKS.set(CLICKS.get() + 1);
+        }
+        // SAFETY: Unhandled messages of the test's own window.
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+    #[test]
+    fn quick_clicks_on_a_drawn_button_all_count() -> windows::core::Result<()> {
+        // SAFETY: Hidden windows of this test thread; messages go only to them.
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(parent),
+                lpszClassName: w!("iMirrorReachButtonTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let create = |class, style, owner| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    w!(""),
+                    style,
+                    0,
+                    0,
+                    40,
+                    40,
+                    owner,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let window = create(w!("iMirrorReachButtonTest"), WS_OVERLAPPED, None)?;
+            let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32);
+            let button = create(w!("BUTTON"), style, Some(window))?;
+            style_button(button);
+            // Windows reports the second and fourth press as double-clicks.
+            for press in [
+                WM_LBUTTONDOWN,
+                WM_LBUTTONDBLCLK,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONDBLCLK,
+            ] {
+                let inside = Some(LPARAM(10 | 10 << 16));
+                SendMessageW(button, press, Some(WPARAM(1)), inside);
+                SendMessageW(button, WM_LBUTTONUP, Some(WPARAM(0)), inside);
+            }
+            DestroyWindow(window)?;
+        }
+        assert_eq!(CLICKS.get(), 4);
+        Ok(())
     }
 }

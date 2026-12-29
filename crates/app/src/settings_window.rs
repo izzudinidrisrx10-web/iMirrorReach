@@ -1,5 +1,9 @@
 //! Native modeless settings; actions are posted to the main window.
-use crate::{control, i18n, theme};
+use crate::{
+    companion, control, i18n,
+    shapes::{self, Shape},
+    theme,
+};
 use imirror_device::{Config, ConnectionChoice, ControlChoice, DisplayChoice, Language};
 use std::{
     cell::{Cell, RefCell},
@@ -8,7 +12,11 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        Graphics::Gdi::*,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            SystemServices::{SS_CENTERIMAGE, SS_RIGHT},
+        },
         UI::{
             Controls::*,
             Input::KeyboardAndMouse::EnableWindow,
@@ -25,8 +33,6 @@ pub const WIRELESS: usize = 212;
 pub const DEVICE: usize = 213;
 pub const REFRESH: usize = 214;
 pub const RECEIVER: usize = 215;
-const WIRELESS_TITLE: usize = 216;
-const WIRELESS_LABEL: usize = 217;
 pub const CONTROL: usize = 220;
 pub const CONTROL_AUTO: usize = 221;
 pub const CONTROL_BT: usize = 222;
@@ -44,7 +50,7 @@ pub const LANGUAGE_EN: usize = 280;
 pub const LANGUAGE_VI: usize = 281;
 pub const GENERAL_PAGE: usize = 4;
 const PAGE_COUNT: usize = 5;
-const NAVIGATION: usize = PAGE_COUNT;
+const FRAME: usize = PAGE_COUNT;
 const REVEAL_FOCUS: u32 = WM_APP + 91;
 const CANVAS: i32 = 270;
 const APPLY: usize = 250;
@@ -53,16 +59,44 @@ const SPEED_LABEL: i32 = 261;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
+/// How an item takes part in the top-to-bottom flow of its page.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Tab,
+    Done,
+    /// Names the card that follows.
+    Heading,
+    /// A card row of this height, holding a control of the second height.
+    Row(i32, i32),
+    /// A control of this width and height at the right end of the previous row.
+    Beside(i32, i32),
+    /// A framed text field of this width at the right end of the previous row.
+    Field(i32),
+    /// Wrapped text inside the card.
+    Text,
+    /// Wrapped text below the card.
+    Note,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    Always,
+    Advanced,
+    Wireless,
+}
 struct Item {
     id: usize,
     window: HWND,
     page: usize,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    advanced: bool,
+    place: Place,
+    when: When,
     source_text: String,
+}
+/// A group of rows, painted behind its controls. Coordinates before scrolling.
+struct Card {
+    top: i32,
+    bottom: i32,
+    lines: Vec<i32>,
+    field: Option<RECT>,
 }
 struct Context {
     owner: HWND,
@@ -71,6 +105,8 @@ struct Context {
     advanced: bool,
     wireless: bool,
     pending_speed: Option<u16>,
+    cards: RefCell<Vec<Card>>,
+    offset: Cell<i32>,
 }
 pub struct Panel {
     window: HWND,
@@ -105,6 +141,8 @@ impl Panel {
             advanced: false,
             wireless: false,
             pending_speed: None,
+            cards: RefCell::default(),
+            offset: Cell::new(0),
         }));
         // SAFETY: Window is owned by this UI thread; context remains allocated until it is destroyed.
         unsafe {
@@ -132,11 +170,13 @@ impl Panel {
                 WINDOW_EX_STYLE::default(),
                 w!("iMirrorReachSettings"),
                 PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL | WS_HSCROLL,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                ((840.0 * initial_scale).round() as i32).min(work_area.right - work_area.left),
-                ((580.0 * initial_scale).round() as i32).min(work_area.bottom - work_area.top),
+                ((f64::from(companion::WIDTH) * initial_scale).round() as i32)
+                    .min(work_area.right - work_area.left),
+                ((f64::from(companion::HEIGHT) * initial_scale).round() as i32)
+                    .min(work_area.bottom - work_area.top),
                 Some(owner),
                 None,
                 Some(instance.into()),
@@ -173,22 +213,20 @@ impl Panel {
                        class: PCWSTR,
                        style: WINDOW_STYLE,
                        page: usize,
-                       x: i32,
-                       y: i32,
-                       width: i32,
-                       height: i32,
-                       advanced: bool|
+                       place: Place,
+                       when: When,
+                       flags: isize|
              -> windows::core::Result<HWND> {
-                let value = wide(i18n::tr(text));
+                let value = wide(&translate(text));
                 let child = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
                     PCWSTR(value.as_ptr()),
                     WS_CHILD | WS_VISIBLE | style,
-                    x,
-                    y,
-                    width,
-                    height,
+                    0,
+                    0,
+                    1,
+                    1,
                     Some(if page < PAGE_COUNT { canvas } else { window }),
                     Some(HMENU(id as *mut c_void)),
                     Some(instance.into()),
@@ -197,144 +235,101 @@ impl Panel {
                 if style.0 & 0xf == BS_OWNERDRAW as u32 {
                     theme::style_button(child);
                 }
+                let card = matches!(place, Place::Row(..) | Place::Beside(..) | Place::Text);
+                theme::add_flags(child, flags | if card { theme::ON_CARD } else { 0 });
                 let _ = SetWindowSubclass(child, Some(focus_child), 0x5343, window.0 as usize);
                 context.borrow_mut().items.push(Item {
                     id,
                     window: child,
                     page,
-                    x,
-                    y,
-                    width,
-                    height,
-                    advanced,
+                    place,
+                    when,
                     source_text: text.to_owned(),
                 });
                 Ok(child)
             };
-            for (position, (index, title)) in [
-                (GENERAL_PAGE, "General"),
-                (0, "Connection"),
-                (1, "Control"),
-                (2, "Display"),
-                (3, "Advanced"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let navigation = add(
-                    200 + index,
-                    title,
-                    w!("BUTTON"),
-                    WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    NAVIGATION,
-                    12,
-                    16 + position as i32 * 42,
-                    136,
-                    38,
-                    false,
-                )?;
-                SetWindowLongPtrW(navigation, GWLP_USERDATA, 8);
-            }
-            let next_label = Cell::new(300usize);
-            let text = |title: &str,
-                        page: usize,
-                        x: i32,
-                        y: i32,
-                        width: i32,
-                        height: i32,
-                        role: isize,
-                        advanced: bool|
-             -> windows::core::Result<HWND> {
-                let id = next_label.get() + 1;
-                next_label.set(id);
-                let child = add(
-                    id,
-                    title,
-                    w!("STATIC"),
-                    WINDOW_STYLE::default(),
-                    page,
-                    x,
-                    y,
-                    width,
-                    height,
-                    advanced,
-                )?;
-                SetWindowLongPtrW(child, GWLP_USERDATA, role);
-                Ok(child)
-            };
-            for (page, title, description) in [
-                (0, "Connection", "Choose how your iPhone connects."),
-                (1, "Control", "Mouse and keyboard control for iPhone."),
-                (2, "Display", "Choose how the image fits your window."),
-                (3, "Advanced", "Optional tools and troubleshooting."),
-                (GENERAL_PAGE, "General", "Choose the application language."),
-            ] {
-                text(title, page, 180, 20, 560, 28, 1, false)?;
-                text(description, page, 180, 52, 560, 22, 2, false)?;
-            }
+            use When::*;
             let radio = WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32);
             let check = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
             let button = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-            text("Language", GENERAL_PAGE, 180, 88, 520, 20, 3, false)?;
-            add(
-                LANGUAGE_EN,
-                "English",
-                w!("BUTTON"),
-                radio | WS_GROUP,
-                GENERAL_PAGE,
-                180,
-                120,
-                510,
-                28,
-                false,
-            )?;
-            add(
-                LANGUAGE_VI,
-                "Tiếng Việt",
-                w!("BUTTON"),
-                radio,
-                GENERAL_PAGE,
-                180,
-                156,
-                510,
-                28,
-                false,
-            )?;
-            text(
-                "Changes apply immediately and are saved automatically.",
-                GENERAL_PAGE,
-                180,
-                206,
-                520,
-                48,
-                2,
-                false,
-            )?;
-            text("Connection mode", 0, 180, 88, 520, 20, 3, false)?;
-            for (i, (id, title)) in [(AUTO, "Automatic"), (USB, "USB"), (WIRELESS, "Wireless")]
-                .into_iter()
-                .enumerate()
-            {
+            for (index, title) in TABS {
                 add(
-                    id,
+                    200 + index,
                     title,
                     w!("BUTTON"),
-                    radio
-                        | if i == 0 {
+                    button,
+                    FRAME,
+                    Place::Tab,
+                    Always,
+                    8,
+                )?;
+            }
+            let next_label = Cell::new(300usize);
+            let label = |title: &str,
+                         page: usize,
+                         place: Place,
+                         when: When,
+                         role: isize,
+                         style: WINDOW_STYLE| {
+                next_label.set(next_label.get() + 1);
+                add(
+                    next_label.get(),
+                    title,
+                    w!("STATIC"),
+                    style,
+                    page,
+                    place,
+                    when,
+                    role,
+                )
+            };
+            let heading = |title: &str, page: usize, when: When| {
+                label(
+                    title,
+                    page,
+                    Place::Heading,
+                    when,
+                    3,
+                    WINDOW_STYLE::default(),
+                )
+            };
+            let single = WINDOW_STYLE(SS_CENTERIMAGE.0);
+            // Options are ticked rows. Text after a line break is a short explanation.
+            let options =
+                |page: usize, rows: &[(usize, &str, When)]| -> windows::core::Result<()> {
+                    for (index, (id, title, when)) in rows.iter().enumerate() {
+                        let group = if index == 0 {
                             WS_GROUP
                         } else {
                             WINDOW_STYLE::default()
-                        },
-                    0,
-                    180,
-                    114 + i as i32 * 28,
-                    510,
-                    26,
-                    false,
-                )?;
-            }
-            text("Device", 0, 180, 216, 520, 20, 3, false)?;
-            add(
+                        };
+                        let height = if title.contains('\n') { 54 } else { 42 };
+                        let place = Place::Row(height, height - 4);
+                        add(
+                            *id,
+                            title,
+                            w!("BUTTON"),
+                            radio | group,
+                            page,
+                            place,
+                            *when,
+                            0,
+                        )?;
+                    }
+                    Ok(())
+                };
+
+            heading("Connection mode", 0, Always)?;
+            options(
+                0,
+                &[
+                    (AUTO, "Automatic", Always),
+                    (USB, "USB", Always),
+                    (WIRELESS, "Wireless", Always),
+                ],
+            )?;
+            heading("Device", 0, Always)?;
+            let devices = add(
                 DEVICE,
                 "",
                 w!("COMBOBOX"),
@@ -342,270 +337,216 @@ impl Panel {
                     | WS_VSCROLL
                     | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32),
                 0,
-                180,
-                242,
-                390,
-                160,
-                false,
+                Place::Row(56, 32),
+                Always,
+                0,
             )?;
+            theme::style_combo(devices);
             add(
                 REFRESH,
                 "Refresh",
                 w!("BUTTON"),
                 button,
                 0,
-                586,
-                242,
-                104,
-                32,
-                false,
-            )?;
-            let wireless_title = add(
-                WIRELESS_TITLE,
-                "Wireless",
-                w!("STATIC"),
-                WINDOW_STYLE::default(),
+                Place::Beside(88, 32),
+                Always,
                 0,
-                180,
-                304,
-                520,
-                20,
-                false,
             )?;
-            SetWindowLongPtrW(wireless_title, GWLP_USERDATA, 3);
-            let wireless_label = add(
-                WIRELESS_LABEL,
-                "Receiver name",
-                w!("STATIC"),
-                WINDOW_STYLE::default(),
-                0,
-                180,
-                328,
-                520,
-                20,
-                false,
-            )?;
-            SetWindowLongPtrW(wireless_label, GWLP_USERDATA, 2);
+            heading("Wireless", 0, Wireless)?;
+            label("Receiver name", 0, Place::Row(56, 24), Wireless, 0, single)?;
             add(
                 RECEIVER,
                 "iMirrorReach",
                 w!("EDIT"),
-                WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 0,
-                180,
-                352,
-                510,
-                32,
-                false,
+                Place::Field(200),
+                Wireless,
+                0,
+            )?;
+            label(
+                "The iPhone shows this name in Screen Mirroring.",
+                0,
+                Place::Note,
+                Wireless,
+                2,
+                WINDOW_STYLE::default(),
             )?;
 
-            text("Control", 1, 180, 88, 520, 20, 3, false)?;
+            heading("Control", 1, Always)?;
             add(
                 CONTROL,
                 "Enable Control",
                 w!("BUTTON"),
                 check,
                 1,
-                180,
-                114,
-                510,
-                28,
-                false,
+                Place::Row(46, 40),
+                Always,
+                0,
             )?;
-            text("Input mode", 1, 180, 154, 520, 20, 3, false)?;
-            for (i, (id, title)) in [
-                (CONTROL_AUTO, "Automatic"),
-                (CONTROL_BT, "Bluetooth Mouse"),
-                (CONTROL_WDA, "Advanced automation (WDA)"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                add(
-                    id,
-                    title,
-                    w!("BUTTON"),
-                    radio
-                        | if i == 0 {
-                            WS_GROUP
-                        } else {
-                            WINDOW_STYLE::default()
-                        },
-                    1,
-                    180,
-                    181 + i as i32 * 28,
-                    510,
-                    26,
-                    i == 2,
-                )?;
-            }
-            text("Pointer sensitivity", 1, 180, 254, 520, 20, 3, false)?;
-            let slider = add(
-                SPEED,
-                "Pointer sensitivity",
-                w!("msctls_trackbar32"),
-                WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
-                1,
-                180,
-                282,
-                440,
-                30,
-                false,
-            )?;
-            SendMessageW(slider, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(5)));
-            SendMessageW(slider, TBM_SETRANGEMAX, Some(WPARAM(1)), Some(LPARAM(200)));
-            SendMessageW(slider, TBM_SETPAGESIZE, None, Some(LPARAM(20)));
-            add(
-                SPEED_LABEL as usize,
-                "100%",
-                w!("STATIC"),
-                WINDOW_STYLE::default(),
-                1,
-                636,
-                285,
-                60,
-                24,
-                false,
-            )?;
-            text("Release shortcut", 1, 180, 328, 520, 20, 3, false)?;
-            text("Ctrl + Alt + Q", 1, 180, 351, 520, 22, 0, false)?;
-            text("Status", 1, 180, 389, 520, 20, 3, false)?;
             add(
                 STATUS as usize,
                 "",
                 w!("STATIC"),
                 WINDOW_STYLE::default(),
                 1,
-                180,
-                413,
-                530,
-                48,
-                false,
+                Place::Text,
+                Always,
+                2,
+            )?;
+            heading("Input mode", 1, Always)?;
+            options(
+                1,
+                &[
+                    (CONTROL_AUTO, "Automatic", Always),
+                    (CONTROL_BT, "Bluetooth Mouse", Always),
+                    (CONTROL_WDA, "Advanced automation (WDA)", Advanced),
+                ],
+            )?;
+            heading("Pointer sensitivity", 1, Always)?;
+            let slider = add(
+                SPEED,
+                "Pointer sensitivity",
+                w!("msctls_trackbar32"),
+                WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
+                1,
+                Place::Row(52, 24),
+                Always,
+                0,
+            )?;
+            theme::style_slider(slider);
+            SendMessageW(slider, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(5)));
+            SendMessageW(slider, TBM_SETRANGEMAX, Some(WPARAM(1)), Some(LPARAM(200)));
+            SendMessageW(slider, TBM_SETPAGESIZE, None, Some(LPARAM(20)));
+            let trailing = WINDOW_STYLE(SS_CENTERIMAGE.0 | SS_RIGHT.0);
+            add(
+                SPEED_LABEL as usize,
+                "100%",
+                w!("STATIC"),
+                trailing,
+                1,
+                Place::Beside(48, 24),
+                Always,
+                0,
+            )?;
+            heading("Release shortcut", 1, Always)?;
+            label(
+                "Give the mouse back to Windows",
+                1,
+                Place::Row(46, 24),
+                Always,
+                0,
+                single,
+            )?;
+            label(
+                "Ctrl + Alt + Q",
+                1,
+                Place::Beside(110, 24),
+                Always,
+                3,
+                trailing,
             )?;
 
-            text("Scaling", 2, 180, 88, 520, 20, 3, false)?;
-            for (i, (id, title, description)) in [
-                (FIT, "Fit", "Show the entire iPhone screen."),
-                (ONE, "1:1", "One source pixel per screen pixel."),
-                (FILL, "Fill", "Fill the window; edges may be cropped."),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let y = 114 + i as i32 * 60;
-                add(
-                    id,
-                    title,
-                    w!("BUTTON"),
-                    radio
-                        | if i == 0 {
-                            WS_GROUP
-                        } else {
-                            WINDOW_STYLE::default()
-                        },
-                    2,
-                    180,
-                    y,
-                    510,
-                    26,
-                    false,
-                )?;
-                text(description, 2, 208, y + 28, 490, 20, 2, false)?;
-            }
-            text("Rendering", 2, 180, 310, 520, 20, 3, false)?;
+            heading("Scaling", 2, Always)?;
+            options(
+                2,
+                &[
+                    (FIT, "Fit\nShow the entire iPhone screen.", Always),
+                    (ONE, "1:1\nOne source pixel per screen pixel.", Always),
+                    (FILL, "Fill\nFill the window; edges may be cropped.", Always),
+                ],
+            )?;
+            heading("Rendering", 2, Always)?;
             add(
                 VSYNC,
                 "Synchronized display",
                 w!("BUTTON"),
                 check,
                 2,
-                180,
-                336,
-                510,
-                28,
-                false,
+                Place::Row(46, 40),
+                Always,
+                0,
             )?;
 
-            text("Advanced features", 3, 180, 88, 520, 20, 3, false)?;
+            heading("Troubleshooting", 3, Always)?;
+            add(
+                DIAGNOSTICS,
+                "Diagnostics\nBluetooth status, pointer pad and bridge.",
+                w!("BUTTON"),
+                button,
+                3,
+                Place::Row(58, 50),
+                Always,
+                theme::ROW | theme::OPENS,
+            )?;
+            add(
+                COPY_DIAGNOSTICS,
+                "Copy Diagnostics\nPaste the report where you ask for help.",
+                w!("BUTTON"),
+                button,
+                3,
+                Place::Row(58, 50),
+                Always,
+                theme::ROW,
+            )?;
+            heading("Advanced features", 3, Always)?;
             add(
                 ADVANCED,
                 "Enable advanced features",
                 w!("BUTTON"),
                 check,
                 3,
-                180,
-                114,
-                510,
-                28,
-                false,
+                Place::Row(46, 40),
+                Always,
+                0,
             )?;
-            text("Troubleshooting", 3, 180, 166, 520, 20, 3, false)?;
-            add(
-                DIAGNOSTICS,
-                "Diagnostics",
-                w!("BUTTON"),
-                button,
-                3,
-                180,
-                194,
-                150,
-                32,
-                false,
-            )?;
-            add(
-                COPY_DIAGNOSTICS,
-                "Copy Diagnostics",
-                w!("BUTTON"),
-                button,
-                3,
-                346,
-                194,
-                190,
-                32,
-                false,
-            )?;
-            text("WDA", 3, 180, 260, 520, 20, 3, true)?;
             add(
                 WDA,
                 "Connect WDA",
                 w!("BUTTON"),
                 button,
                 3,
-                180,
-                288,
-                150,
-                32,
-                true,
+                Place::Row(48, 40),
+                Advanced,
+                theme::ROW,
             )?;
-            text(
+            label(
                 "Requires a signed iPhone runner, Developer Mode and a local connection. Optional.",
                 3,
-                180,
-                336,
-                520,
-                56,
+                Place::Note,
+                Advanced,
                 2,
-                true,
+                WINDOW_STYLE::default(),
             )?;
+
+            heading("Language", GENERAL_PAGE, Always)?;
+            options(
+                GENERAL_PAGE,
+                &[
+                    (LANGUAGE_EN, "English", Always),
+                    (LANGUAGE_VI, "Tiếng Việt", Always),
+                ],
+            )?;
+            label(
+                "Changes apply immediately and are saved automatically.",
+                GENERAL_PAGE,
+                Place::Note,
+                Always,
+                2,
+                WINDOW_STYLE::default(),
+            )?;
+            // Filled with the accent colour: the one way out of this window.
             add(
                 APPLY,
                 "Done",
                 w!("BUTTON"),
                 button,
-                NAVIGATION,
-                700,
-                492,
-                100,
-                32,
-                false,
+                FRAME,
+                Place::Done,
+                Always,
+                1,
             )?;
-            let appearance = theme::refresh(window);
-            appearance.apply_fonts(window);
-            for item in &context.borrow().items {
-                if item.page < PAGE_COUNT && item.y == 22 {
-                    appearance.set_font(item.window, true);
-                }
-            }
+            theme::refresh(window).apply_fonts(window);
             layout(window, &context.borrow());
             guard.armed = false;
             Ok(Self {
@@ -620,7 +561,10 @@ impl Panel {
     }
     pub fn show(&self, page: usize) {
         self.context.borrow_mut().page = page.min(PAGE_COUNT - 1);
-        layout(self.window, &self.context.borrow()); // SAFETY: Owned modeless window, no input sent to the phone.
+        layout(self.window, &self.context.borrow());
+        let owner = self.context.borrow().owner;
+        companion::open(owner, self.window, companion::Side::Right);
+        // SAFETY: Owned modeless window, no input sent to the phone.
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
             let _ = SetForegroundWindow(self.window);
@@ -642,7 +586,7 @@ impl Panel {
                         && !matches!(item.id, RECEIVER | DEVICE)
                         && item.id != SPEED_LABEL as usize
                     {
-                        let value = wide(i18n::tr(&item.source_text));
+                        let value = wide(&translate(&item.source_text));
                         let _ = SetWindowTextW(item.window, PCWSTR(value.as_ptr()));
                     }
                 }
@@ -652,7 +596,7 @@ impl Panel {
             self.last_status = None;
             layout(self.window, &self.context.borrow());
         }
-        let (layout_changed, display_speed) = {
+        let (mut layout_changed, display_speed) = {
             let mut state = self.context.borrow_mut();
             let wireless = config.connection == ConnectionChoice::Wireless;
             let changed = state.advanced != config.advanced || state.wireless != wireless;
@@ -742,6 +686,8 @@ impl Panel {
                     let _ = SetWindowTextW(label, PCWSTR(value.as_ptr()));
                 }
                 self.last_status = Some(status);
+                // A longer status needs a taller card.
+                layout_changed = true;
             }
             if let Ok(wda) = child_control(self.window, WDA as i32) {
                 let _ = EnableWindow(wda, config.advanced);
@@ -837,10 +783,8 @@ impl Panel {
                 checked += 1;
             }
         }
-        scroll(self.window, SB_HORZ, 6, 0);
         scroll(
             self.window,
-            SB_VERT,
             if std::env::args().any(|a| a == "--ui-test-scroll-end") {
                 7
             } else {
@@ -874,12 +818,60 @@ impl Panel {
         Ok(())
     }
 }
+const TABS: [(usize, &str); PAGE_COUNT] = [
+    (0, "Connection"),
+    (1, "Control"),
+    (2, "Display"),
+    (3, "Advanced"),
+    (GENERAL_PAGE, "General"),
+];
+/// Each line has its own translation.
+fn translate(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(i18n::tr).collect();
+    lines.join("\n")
+}
 fn child_control(window: HWND, id: i32) -> windows::core::Result<HWND> {
     // SAFETY: Lookup is limited to the owned settings window and its content viewport.
     unsafe {
         GetDlgItem(Some(window), id)
             .or_else(|_| GetDlgItem(Some(GetDlgItem(Some(window), CANVAS)?), id))
     }
+}
+fn paint_cards(canvas: HWND, parent: HWND, dc: HDC) {
+    let theme = theme::current(parent);
+    let mut client = RECT::default();
+    let mut marks = Vec::new();
+    // SAFETY: The parent's user data is the Context that its Panel keeps allocated
+    // until both windows are destroyed. A busy RefCell only delays the cards.
+    unsafe {
+        let _ = GetClientRect(canvas, &mut client);
+        let context = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const RefCell<Context>;
+        if let Some(context) = context.as_ref().and_then(|cell| cell.try_borrow().ok()) {
+            let (left, right) = (theme.px(16), client.right - theme.px(16));
+            let offset = context.offset.get();
+            for card in context.cards.borrow().iter() {
+                marks.push(theme.card(RECT {
+                    left,
+                    right,
+                    top: card.top - offset,
+                    bottom: card.bottom - offset,
+                }));
+                if let Some(field) = card.field {
+                    marks.push(theme.field(RECT {
+                        top: field.top - offset,
+                        bottom: field.bottom - offset,
+                        ..field
+                    }));
+                }
+                marks.extend(
+                    card.lines
+                        .iter()
+                        .map(|y| theme.divider(left + theme.px(14), right, y - offset)),
+                );
+            }
+        }
+    }
+    shapes::draw(dc, client, theme.background, &marks);
 }
 unsafe extern "system" fn canvas_proc(
     window: HWND,
@@ -890,19 +882,20 @@ unsafe extern "system" fn canvas_proc(
     owner: usize,
 ) -> LRESULT {
     let parent = HWND(owner as *mut c_void);
-    if message == WM_ERASEBKGND {
-        // SAFETY: Erase only the viewport rectangle. Using the parent's larger
-        // rectangle can paint over pinned controls when Windows supplies a print DC.
+    // The STATIC class would fill its whole area, so paint the cards here instead.
+    if matches!(message, WM_ERASEBKGND | WM_PRINTCLIENT) {
+        paint_cards(window, parent, HDC(wparam.0 as *mut c_void));
+        return LRESULT(isize::from(message == WM_ERASEBKGND));
+    }
+    if message == WM_PAINT {
+        // SAFETY: A matched BeginPaint/EndPaint pair for this live viewport.
         unsafe {
-            let mut rect = RECT::default();
-            let _ = GetClientRect(window, &mut rect);
-            windows::Win32::Graphics::Gdi::FillRect(
-                windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void),
-                &rect,
-                theme::current(parent).brush,
-            );
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(window, &mut paint);
+            paint_cards(window, parent, dc);
+            let _ = EndPaint(window, &paint);
         }
-        return LRESULT(1);
+        return LRESULT(0);
     }
     if let Some(result) = theme::paint_message(parent, message, wparam, lparam) {
         return result;
@@ -950,141 +943,218 @@ fn control_guidance(config: &Config, input: &control::Snapshot) -> &'static str 
     }
 }
 fn item_visible(item: &Item, context: &Context) -> bool {
-    (item.page == NAVIGATION || item.page == context.page)
-        && (!item.advanced || context.advanced)
-        && (!matches!(item.id, RECEIVER | WIRELESS_TITLE | WIRELESS_LABEL) || context.wireless)
+    (item.page == FRAME || item.page == context.page)
+        && match item.when {
+            When::Always => true,
+            When::Advanced => context.advanced,
+            When::Wireless => context.wireless,
+        }
 }
-fn item_rect(item: &Item, context: &Context, width: i32) -> (i32, i32, i32, i32) {
-    if item.page == NAVIGATION {
-        return (item.x, item.y, item.width, item.height);
+fn strip(theme: &theme::Theme, client: &RECT) -> RECT {
+    RECT {
+        left: theme.px(16),
+        top: theme.px(12),
+        right: client.right - theme.px(16),
+        bottom: theme.px(48),
     }
-    let mut x = item.x - 160;
-    let mut y = item.y;
-    let mut w = item.width;
-    let mut h = item.height;
-    if item.page == 1 && item.y >= 254 && context.advanced {
-        y += 28;
-    }
-    let available = (width - 40).max(160);
-    if item.width >= 480 {
-        w = w.min(available);
-    }
-    if item.page == 0 && width < 550 {
-        if item.id == DEVICE {
-            w = available;
+}
+/// Position the current page's items from top to bottom, for a viewport this wide.
+fn flow(
+    context: &Context,
+    theme: &theme::Theme,
+    width: i32,
+) -> (Vec<(HWND, RECT)>, Vec<Card>, i32) {
+    let px = |n| theme.px(n);
+    let (edge, pad) = (px(16), px(14));
+    let mut placed: Vec<(HWND, RECT)> = Vec::new();
+    let mut cards: Vec<Card> = Vec::new();
+    let mut open = false;
+    let mut y = 0;
+    let visible = |item: &&Item| item.page < PAGE_COUNT && item_visible(item, context);
+    for item in context.items.iter().filter(visible) {
+        let row = |top: i32, height: i32, inset: i32| RECT {
+            left: edge + inset,
+            top,
+            right: (width - edge - inset).max(edge + inset + 1),
+            bottom: top + height,
+        };
+        if matches!(item.place, Place::Row(..) | Place::Text) && !open {
+            open = true;
+            cards.push(Card {
+                top: y,
+                bottom: y,
+                lines: Vec::new(),
+                field: None,
+            });
         }
-        if item.id == REFRESH {
-            x = 20;
-            y += 42;
+        let rect = match item.place {
+            Place::Tab | Place::Done => continue,
+            Place::Heading => {
+                open = false;
+                y += px(if y == 0 { 8 } else { 22 });
+                let rect = row(y, px(20), px(2));
+                y += px(28);
+                rect
+            }
+            Place::Row(height, control) => {
+                if let Some(card) = cards.last_mut()
+                    && card.top != y
+                {
+                    card.lines.push(y);
+                }
+                // A row button carries its own padding, so its text still lines up.
+                // A slider's track also starts a little inside its control.
+                let inset = if theme::is_row(item.window) || item.id == SPEED {
+                    px(6)
+                } else {
+                    pad
+                };
+                let (height, control) = (px(height), px(control));
+                let rect = row(y + (height - control) / 2, control, inset);
+                y += height;
+                rect
+            }
+            Place::Beside(..) | Place::Field(_) => {
+                let (wide, tall) = match item.place {
+                    Place::Beside(wide, tall) => (wide, tall),
+                    Place::Field(wide) => (wide, 32),
+                    _ => continue,
+                };
+                let mut rect = row(0, px(tall), pad);
+                if let Some((_, previous)) = placed.last_mut() {
+                    rect.left = (rect.right - px(wide)).max(previous.left + px(60));
+                    previous.right = rect.left - px(10);
+                    rect.top = (previous.top + previous.bottom - px(tall)) / 2;
+                    rect.bottom = rect.top + px(tall);
+                }
+                if matches!(item.place, Place::Field(_))
+                    && let Some(card) = cards.last_mut()
+                {
+                    // The edit control sits inside its painted frame.
+                    card.field = Some(rect);
+                    rect.left += px(10);
+                    rect.right -= px(10);
+                    rect.top += px(7);
+                    rect.bottom -= px(5);
+                }
+                rect
+            }
+            Place::Text | Place::Note => {
+                let inside = item.place == Place::Text;
+                let inset = if inside { pad } else { px(2) };
+                if !inside {
+                    open = false;
+                    y += px(8);
+                }
+                let mut rect = row(y, 0, inset);
+                rect.bottom += theme.text_height(item.window, rect.right - rect.left);
+                y = rect.bottom + if inside { px(12) } else { 0 };
+                rect
+            }
+        };
+        if open && let Some(card) = cards.last_mut() {
+            card.bottom = y;
         }
-        if item.y >= 304 {
-            y += 42;
-        }
+        placed.push((item.window, rect));
     }
-    if item.id == DEVICE {
-        h = 32;
-    }
-    let slider_width = (width - 112).clamp(100, 440);
-    if item.id == SPEED {
-        w = slider_width;
-    }
-    if item.id == SPEED_LABEL as usize {
-        x = 20 + slider_width + 16;
-    }
-    if item.page == 3 && width < 410 {
-        if item.id == COPY_DIAGNOSTICS {
-            x = 20;
-            y += 42;
-        }
-        if item.y >= 260 {
-            y += 42;
-        }
-    }
-    (x, y, w, h)
+    (placed, cards, y + px(16))
 }
 fn layout(window: HWND, context: &Context) {
-    let theme = theme::current(window); // SAFETY: All controls are owned by this UI thread and remain alive while context is borrowed.
+    let theme = theme::current(window);
+    let px = |n| theme.px(n);
+    // SAFETY: All controls are owned by this UI thread and remain alive while context is borrowed.
     unsafe {
-        let mut client = RECT::default();
-        let _ = GetClientRect(window, &mut client);
         let Ok(canvas) = GetDlgItem(Some(window), CANVAS) else {
             return;
         };
-        let sidebar = theme.px(160);
-        let viewport_width = (client.right - sidebar).max(1);
-        let viewport_height = (client.bottom - theme.px(64)).max(1);
-        let _ = MoveWindow(canvas, sidebar, 0, viewport_width, viewport_height, true);
-        let logical_width = (i64::from(viewport_width) * 96 / i64::from(theme.dpi)) as i32;
-        let visible = context
-            .items
-            .iter()
-            .filter(|i| item_visible(i, context) && i.page < PAGE_COUNT);
-        let width = visible
-            .clone()
-            .map(|i| {
-                let r = item_rect(i, context, logical_width);
-                theme.px(r.0 + r.2 + 16)
-            })
-            .max()
-            .unwrap_or(1)
-            .max(viewport_width);
-        let height = visible
-            .map(|i| {
-                let r = item_rect(i, context, logical_width);
-                theme.px(r.1 + r.3 + 16)
-            })
-            .max()
-            .unwrap_or(1)
-            .max(viewport_height);
-        let mut offsets = [0; 2];
-        for (index, bar, extent, page) in [
-            (0, SB_HORZ, width, viewport_width),
-            (1, SB_VERT, height, viewport_height),
-        ] {
+        let mut client = RECT::default();
+        let _ = GetClientRect(window, &mut client);
+        let top = px(56);
+        let mut view = (0, 0);
+        let mut page = (Vec::new(), Vec::new(), 0);
+        let mut offset = 0;
+        // Showing or hiding the scroll bar changes the width, so measure again once.
+        for _ in 0..2 {
+            let _ = GetClientRect(window, &mut client);
+            let next = (client.right.max(1), (client.bottom - top - px(58)).max(1));
+            if next == view {
+                break;
+            }
+            view = next;
+            page = flow(context, &theme, view.0);
             let mut info = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
                 fMask: SIF_POS,
                 ..Default::default()
             };
-            let _ = GetScrollInfo(window, bar, &mut info);
+            let _ = GetScrollInfo(window, SB_VERT, &mut info);
             info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
             info.nMin = 0;
-            info.nMax = extent - 1;
-            info.nPage = page.max(1) as u32;
-            offsets[index] = SetScrollInfo(window, bar, &info, true);
+            info.nMax = page.2.max(view.1) - 1;
+            info.nPage = view.1 as u32;
+            offset = SetScrollInfo(window, SB_VERT, &info, true);
         }
+        let (placed, cards, _) = page;
+        context.cards.replace(cards);
+        context.offset.set(offset);
+        let _ = MoveWindow(canvas, 0, top, view.0, view.1, true);
         for item in &context.items {
-            let visible = item_visible(item, context);
-            let _ = ShowWindow(item.window, if visible { SW_SHOW } else { SW_HIDE });
-            let r = item_rect(item, context, logical_width);
-            let x = if item.id == APPLY {
-                client.right - theme.px(120)
-            } else if item.page < PAGE_COUNT {
-                theme.px(r.0) - offsets[0]
+            let show = item_visible(item, context);
+            let _ = ShowWindow(item.window, if show { SW_SHOW } else { SW_HIDE });
+        }
+        for (child, rect) in placed {
+            let drop = if GetDlgCtrlID(child) == DEVICE as i32 {
+                px(128)
             } else {
-                theme.px(item.x)
-            };
-            let y = if item.id == APPLY {
-                client.bottom - theme.px(48)
-            } else if item.page < PAGE_COUNT {
-                theme.px(r.1) - offsets[1]
-            } else {
-                theme.px(item.y)
+                0
             };
             let _ = MoveWindow(
-                item.window,
-                x,
-                y,
-                theme.px(r.2),
-                theme.px(if item.id == DEVICE { 160 } else { r.3 }),
+                child,
+                rect.left,
+                rect.top - offset,
+                rect.right - rect.left,
+                rect.bottom - rect.top + drop,
                 true,
             );
         }
-        for i in 0..PAGE_COUNT as i32 {
-            if let Ok(button) = GetDlgItem(Some(window), 200 + i) {
-                theme::set_active(button, i as usize == context.page);
-            }
+        let _ = InvalidateRect(Some(canvas), None, false);
+        // Every tab gets its text width plus an equal share of what is left.
+        let strip = strip(&theme, &client);
+        let tabs: Vec<_> = context
+            .items
+            .iter()
+            .filter(|item| item.place == Place::Tab)
+            .map(|item| (item, theme.text_width(item.window)))
+            .collect();
+        let text: i32 = tabs.iter().map(|(_, width)| width).sum();
+        let inner = strip.right - strip.left - px(6);
+        let count = tabs.len().max(1) as i32;
+        let mut x = strip.left + px(3);
+        for (index, (item, width)) in tabs.into_iter().enumerate() {
+            let left = (inner - text).max(0);
+            let share = left * (index as i32 + 1) / count - left * index as i32 / count;
+            let width = if text > inner {
+                inner / count
+            } else {
+                width + share
+            };
+            let height = strip.bottom - strip.top - px(6);
+            let _ = MoveWindow(item.window, x, strip.top + px(3), width, height, true);
+            theme::set_active(item.window, item.id - 200 == context.page);
+            x += width;
         }
+        if let Ok(done) = GetDlgItem(Some(window), APPLY as i32) {
+            let (width, height) = (px(96), px(34));
+            let _ = MoveWindow(
+                done,
+                client.right - px(16) - width,
+                client.bottom - px(12) - height,
+                width,
+                height,
+                true,
+            );
+        }
+        let _ = InvalidateRect(Some(window), None, true);
     }
 }
 unsafe extern "system" fn procedure(
@@ -1101,6 +1171,25 @@ unsafe extern "system" fn procedure(
         return crate::ui_input::default_button(window);
     }
     if message == WM_USER + 1 {
+        return LRESULT(1);
+    }
+    if message == WM_ERASEBKGND {
+        let theme = theme::current(window);
+        let mut client = RECT::default();
+        // SAFETY: Read-only size of this live window.
+        let _ = unsafe { GetClientRect(window, &mut client) };
+        let tabs = Shape::Box {
+            rect: strip(&theme, &client),
+            radius: theme.px(9),
+            fill: theme.well,
+            line: None,
+        };
+        shapes::draw(
+            HDC(wparam.0 as *mut c_void),
+            client,
+            theme.background,
+            &[tabs],
+        );
         return LRESULT(1);
     }
     if let Some(result) = theme::paint_message(window, message, wparam, lparam) {
@@ -1147,10 +1236,7 @@ unsafe extern "system" fn procedure(
                     return LRESULT(0);
                 }
                 WM_HSCROLL => {
-                    if lparam.0 == 0 {
-                        scroll(window, SB_HORZ, (wparam.0 & 0xffff) as i32, 0);
-                        layout(window, &cell.borrow());
-                    } else if let Ok(slider) = child_control(window, SPEED as i32) {
+                    if let Ok(slider) = child_control(window, SPEED as i32) {
                         let value = SendMessageW(slider, WM_USER, None, None).0;
                         cell.borrow_mut().pending_speed = Some(value.clamp(5, 200) as u16);
                         let _ = PostMessageW(
@@ -1163,24 +1249,23 @@ unsafe extern "system" fn procedure(
                     return LRESULT(0);
                 }
                 WM_VSCROLL => {
-                    scroll(window, SB_VERT, (wparam.0 & 0xffff) as i32, 0);
+                    scroll(window, (wparam.0 & 0xffff) as i32, 0);
                     layout(window, &cell.borrow());
                     return LRESULT(0);
                 }
                 WM_MOUSEWHEEL => {
                     let steps = ((wparam.0 >> 16) as u16 as i16) as i32;
-                    scroll(
-                        window,
-                        SB_VERT,
-                        -1,
-                        -steps * theme::current(window).px(48) / 120,
-                    );
+                    scroll(window, -1, -steps * theme::current(window).px(48) / 120);
                     layout(window, &cell.borrow());
                     return LRESULT(0);
                 }
                 REVEAL_FOCUS => {
                     reveal(window, HWND(lparam.0 as *mut c_void));
                     layout(window, &cell.borrow());
+                    return LRESULT(0);
+                }
+                WM_EXITSIZEMOVE => {
+                    companion::dropped(window);
                     return LRESULT(0);
                 }
                 WM_CLOSE => {
@@ -1196,7 +1281,7 @@ unsafe extern "system" fn procedure(
                 WM_GETMINMAXINFO => {
                     let info = &mut *(lparam.0 as *mut MINMAXINFO);
                     let theme = theme::current(window);
-                    info.ptMinTrackSize.x = theme.px(620);
+                    info.ptMinTrackSize.x = theme.px(380);
                     info.ptMinTrackSize.y = theme.px(360);
                     return LRESULT(0);
                 }
@@ -1216,6 +1301,7 @@ unsafe extern "system" fn procedure(
                 }
                 WM_THEMECHANGED | WM_SETTINGCHANGE => {
                     theme::refresh(window);
+                    layout(window, &cell.borrow());
                     return LRESULT(0);
                 }
                 _ => {}
@@ -1224,8 +1310,9 @@ unsafe extern "system" fn procedure(
         DefWindowProcW(window, message, wparam, lparam)
     }
 }
-fn scroll(window: HWND, bar: SCROLLBAR_CONSTANTS, command: i32, delta: i32) {
-    // SAFETY: Window owns both native scrollbars; structure sizes and masks are initialized.
+pub fn scroll(window: HWND, command: i32, delta: i32) {
+    let bar = SB_VERT;
+    // SAFETY: Window owns its native scroll bar; structure sizes and masks are initialized.
     unsafe {
         let mut info = SCROLLINFO {
             cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -1270,17 +1357,8 @@ fn reveal(window: HWND, child: HWND) {
         if !windows::Win32::Graphics::Gdi::ClientToScreen(canvas, &mut origin).as_bool() {
             return;
         }
-        let left = bounds.left - origin.x;
         let top = bounds.top - origin.y;
-        let right = bounds.right - origin.x;
         let bottom = bounds.bottom - origin.y;
-        let dx = if right - left > client.right - 16 || left < 8 {
-            left - 8
-        } else if right > client.right - 8 {
-            right - client.right + 8
-        } else {
-            0
-        };
         let dy = if top < 8 {
             top - 8
         } else if bottom > client.bottom - 8 {
@@ -1288,8 +1366,7 @@ fn reveal(window: HWND, child: HWND) {
         } else {
             0
         };
-        scroll(window, SB_HORZ, -1, dx);
-        scroll(window, SB_VERT, -1, dy);
+        scroll(window, -1, dy);
     }
 }
 unsafe extern "system" fn focus_child(

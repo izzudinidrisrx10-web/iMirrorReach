@@ -21,7 +21,6 @@ pub fn tr(english: &str) -> &str {
         }
         "General" => "Chung",
         "Language" => "Ngôn ngữ",
-        "Choose the application language." => "Chọn ngôn ngữ hiển thị của ứng dụng.",
         "Changes apply immediately and are saved automatically." => {
             "Áp dụng ngay và tự động lưu lựa chọn."
         }
@@ -30,10 +29,6 @@ pub fn tr(english: &str) -> &str {
         "Control" => "Điều khiển",
         "Display" => "Hiển thị",
         "Advanced" => "Nâng cao",
-        "Choose how your iPhone connects." => "Chọn cách kết nối iPhone.",
-        "Mouse and keyboard control for iPhone." => "Điều khiển iPhone bằng chuột và bàn phím.",
-        "Choose how the image fits your window." => "Chọn cách hiển thị hình trong cửa sổ.",
-        "Optional tools and troubleshooting." => "Công cụ tùy chọn và xử lý sự cố.",
         "Connection mode" => "Chế độ kết nối",
         "Automatic" => "Tự động",
         "Wireless" => "Không dây",
@@ -110,17 +105,18 @@ pub fn tr(english: &str) -> &str {
         "Starting Bluetooth control. See Diagnostics if it does not start." => {
             "Đang bật điều khiển Bluetooth. Xem Chẩn đoán nếu không khởi động được."
         }
-        "Mouse control is unavailable. Open Advanced Diagnostics for details; Ctrl+Alt+Q must be available before capture." => {
+        "Mouse control is unavailable. Open Diagnostics for details; Ctrl+Alt+Q must be available before capture." => {
             "Không thể điều khiển chuột. Xem Chẩn đoán nâng cao; Ctrl+Alt+Q phải khả dụng trước khi thu nhận input."
         }
-        "Bridge is active, so your mouse cannot control the iPhone. Press Ctrl+Alt+Q, or Release in Advanced Diagnostics, then click the iPhone screen again." => {
+        "Bridge is active, so your mouse cannot control the iPhone. Press Ctrl+Alt+Q, or Release in Diagnostics, then click the iPhone screen again." => {
             "Bridge đang bật nên chuột không thể điều khiển iPhone. Nhấn Ctrl+Alt+Q hoặc Ngừng điều khiển trong Chẩn đoán nâng cao, rồi bấm lại vào hình iPhone."
         }
         "Could not save settings" => "Không lưu được cài đặt",
         "Could not copy diagnostics" => "Không sao chép được chẩn đoán",
         "iMirrorReach could not start" => "Không khởi động được iMirrorReach",
-        "Advanced Diagnostics" => "Chẩn đoán nâng cao",
-        "Arm GUI Control" => "Bật nút điều khiển",
+        "iMirrorReach Diagnostics" => "Chẩn đoán iMirrorReach",
+        "Arm pad" => "Bật bàn điều khiển",
+        "Arm bridge" => "Bật Bridge",
         "Release" => "Ngừng điều khiển",
         "Fine Left" => "Trái nhẹ",
         "Fine Up" => "Lên nhẹ",
@@ -131,16 +127,38 @@ pub fn tr(english: &str) -> &str {
         "Coarse Down" => "Xuống xa",
         "Coarse Right" => "Phải xa",
         "Left Click" => "Bấm trái",
-        "GUI armed. Watch the iPhone pointer. Ctrl+Alt+Q releases." => {
-            "Đã bật nút điều khiển. Quan sát con trỏ iPhone. Ctrl+Alt+Q để ngừng."
+        "Pad armed. Watch the iPhone pointer. Ctrl+Alt+Q releases." => {
+            "Đã bật bàn điều khiển. Quan sát con trỏ iPhone. Ctrl+Alt+Q để ngừng."
         }
-        "GUI released. Arm to use relative movement and click." => {
-            "Đã ngừng điều khiển. Bật để di chuyển tương đối và bấm."
+        "Arm the pad to move and click, or arm the bridge for a local agent." => {
+            "Bật bàn điều khiển để di chuyển và bấm, hoặc bật Bridge cho tác nhân cục bộ."
         }
-        "GUI control requires Bluetooth Ready and this window in front." => {
-            "Cần Bluetooth sẵn sàng và cửa sổ này ở phía trước."
+        "To arm, connect Bluetooth and keep this window in front." => {
+            "Để bật, hãy kết nối Bluetooth và giữ cửa sổ này ở phía trước."
         }
         "Mouse speed" => "Độ nhạy chuột",
+        "Arm the pad to move and click. The bridge also needs the iPhone picture." => {
+            "Bật bàn điều khiển để di chuyển và bấm. Bridge cần có hình iPhone."
+        }
+        "Ready to control the iPhone" => "Sẵn sàng điều khiển iPhone",
+        "Bluetooth mouse not ready" => "Chuột Bluetooth chưa sẵn sàng",
+        "Send control to" => "Thiết bị nhận",
+        "Pointer pad" => "Bàn điều khiển con trỏ",
+        "Inner arrows move a little. Outer arrows move farther." => {
+            "Mũi tên trong di chuyển ít. Mũi tên ngoài di chuyển xa hơn."
+        }
+        "For your own mouse only. The pad uses fixed steps." => {
+            "Chỉ dành cho chuột của bạn. Bàn điều khiển dùng bước cố định."
+        }
+        "Technical details" => "Chi tiết kỹ thuật",
+        "The iPhone shows this name in Screen Mirroring." => {
+            "iPhone hiển thị tên này trong Phản chiếu màn hình."
+        }
+        "Give the mouse back to Windows" => "Trả chuột lại cho Windows",
+        "Bluetooth status, pointer pad and bridge." => {
+            "Trạng thái Bluetooth, bàn điều khiển và Bridge."
+        }
+        "Paste the report where you ask for help." => "Dán báo cáo vào nơi bạn cần hỗ trợ.",
         "Layout test — no phone video" => "Kiểm tra bố cục — không có video iPhone",
         _ => english,
     }

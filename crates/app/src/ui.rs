@@ -284,6 +284,7 @@ impl Ui {
                 )?;
             }
             layout(self);
+            crate::companion::settle(self.window);
             Ok(())
         })();
         if let Err(error) = result {
@@ -376,6 +377,7 @@ impl Ui {
             self.needs_autosize = false;
             self.last_monitor = Some(monitor_key(monitor.rcWork));
             layout(self);
+            crate::companion::settle(self.window);
             Ok(true)
         })();
         match result {
@@ -643,7 +645,7 @@ impl Ui {
             self.control.send(control::Command::WdaConnect);
         } else if !self.control.enable() {
             self.config.control_enabled = false;
-            self.error("Mouse control is unavailable. Open Advanced Diagnostics for details; Ctrl+Alt+Q must be available before capture.");
+            self.error("Mouse control is unavailable. Open Diagnostics for details; Ctrl+Alt+Q must be available before capture.");
         }
         self.persist();
         self.refresh_labels();
@@ -885,6 +887,7 @@ impl Ui {
                     .settings
                     .as_ref()
                     .map(settings::Panel::handle)
+                    .or_else(|| self.diagnostics.as_ref().map(ble_panel::BlePanel::handle))
                     .unwrap_or(self.window);
                 if let Err(error) = crate::ui_snapshot::save(target, std::path::Path::new(path)) {
                     self.smoke_error = Some(format!("UI snapshot failed: {error}"));
@@ -1337,6 +1340,9 @@ pub fn run(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
             {
                 state.borrow_mut().open_settings(page);
             }
+            if args.iter().any(|a| a == "--ui-test-diagnostics") {
+                state.borrow_mut().open_diagnostics();
+            }
             if args.iter().any(|a| a == "--ui-test-switch-language") {
                 let mut ui = state.borrow_mut();
                 let target = if ui.config.language == Language::English {
@@ -1358,26 +1364,31 @@ pub fn run(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
             if result.0 == 0 {
                 break;
             }
-            let panel = state
-                .borrow()
-                .settings
-                .as_ref()
-                .map(settings::Panel::handle);
+            let panels = {
+                let ui = state.borrow();
+                [
+                    ui.settings.as_ref().map(settings::Panel::handle),
+                    ui.diagnostics.as_ref().map(ble_panel::BlePanel::handle),
+                ]
+            };
             let focus = GetFocus();
             crate::ui_input::observe_message(&message);
             let keyboard = (WM_KEYFIRST..=WM_KEYLAST).contains(&message.message);
-            let in_settings = keyboard
-                && panel.is_some_and(|panel| {
+            let in_panel = keyboard
+                && panels.into_iter().flatten().any(|panel| {
                     IsWindowVisible(panel).as_bool()
                         && (focus == panel || IsChild(panel, focus).as_bool())
                         && IsDialogMessageW(panel, &message).as_bool()
                 });
             let preview = state.borrow().preview;
             let in_main = keyboard
-                && !in_settings
+                && !in_panel
                 && focus != preview
                 && IsDialogMessageW(window, &message).as_bool();
-            if !in_settings && !in_main {
+            if in_panel && let Some(window) = panels[1] {
+                ble_panel::reveal_focus(window);
+            }
+            if !in_panel && !in_main {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -1528,9 +1539,9 @@ fn layout(ui: &Ui) {
         let _ = ShowWindow(ui.home, SW_HIDE);
         let _ = MoveWindow(
             ui.empty,
-            px(32),
+            px(20),
             top + (viewport_height - px(88)) / 2,
-            (width - px(64)).max(1),
+            (width - px(40)).max(1),
             px(88),
             true,
         );
@@ -1841,7 +1852,7 @@ unsafe extern "system" fn window_proc(
         }
         if message == BRIDGE_BLOCKED {
             let text = wide(i18n::tr(
-                "Bridge is active, so your mouse cannot control the iPhone. Press Ctrl+Alt+Q, or Release in Advanced Diagnostics, then click the iPhone screen again.",
+                "Bridge is active, so your mouse cannot control the iPhone. Press Ctrl+Alt+Q, or Release in Diagnostics, then click the iPhone screen again.",
             ));
             MessageBoxW(
                 Some(window),
@@ -1854,6 +1865,10 @@ unsafe extern "system" fn window_proc(
         if message == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        if message == WM_WINDOWPOSCHANGED {
+            // Settings and Diagnostics move together with the mirror.
+            crate::companion::follow(window);
         }
         if message == WM_DESTROY {
             PostQuitMessage(0);
@@ -1938,6 +1953,7 @@ unsafe extern "system" fn window_proc(
                     if ui.needs_autosize {
                         ui.resize_to_phone(None);
                     }
+                    crate::companion::settle(window);
                     return LRESULT(0);
                 }
                 WM_SIZING if ui.config.display == DisplayChoice::Fit && ui.fullscreen.is_none() => {
