@@ -57,10 +57,11 @@ const MODES: [(i32, &str); 3] = [
     (BRIDGE, "Arm bridge"),
     (RELEASE, "Release"),
 ];
+/// Screen readers name a list or text box after the label created just before it,
+/// so the last two come right before the device list and the technical details.
 const LABELS: [(i32, &str, isize); 8] = [
     (READY, "Bluetooth mouse not ready", 3 | theme::ON_CARD),
     (GUI_STATUS, "", 2 | theme::ON_CARD),
-    (TARGET_TITLE, "Send control to", theme::ON_CARD),
     (PAD_TITLE, "Pointer pad", 3),
     (
         PAD_HINT,
@@ -73,6 +74,7 @@ const LABELS: [(i32, &str, isize); 8] = [
         "For your own mouse only. The pad uses fixed steps.",
         2 | theme::ON_CARD,
     ),
+    (TARGET_TITLE, "Send control to", theme::ON_CARD),
     (DETAILS_TITLE, "Technical details", 3),
 ];
 const ACTIONS: [(&str, GuiAction); 9] = [
@@ -192,8 +194,11 @@ impl BlePanel {
                         theme::add_flags(child, flags);
                         windows::core::Result::Ok(child)
                     };
-                for (id, text, flags) in LABELS {
-                    add(id, w!("STATIC"), text, WINDOW_STYLE::default(), flags)?;
+                let label =
+                    |(id, text, flags)| add(id, w!("STATIC"), text, WINDOW_STYLE::default(), flags);
+                let [others @ .., details_title] = LABELS;
+                for item in others {
+                    label(item)?;
                 }
                 let targets = add(
                     TARGETS,
@@ -241,6 +246,7 @@ impl BlePanel {
                     WINDOW_STYLE(SS_CENTERIMAGE.0 | SS_RIGHT.0),
                     theme::ON_CARD,
                 )?;
+                label(details_title)?;
                 let details = add(
                     DETAILS,
                     w!("EDIT"),
@@ -646,7 +652,7 @@ fn layout(hwnd: HWND) {
         let client = content(hwnd, &theme);
         let place = |id, x: i32, y: i32, w: i32, h: i32| {
             if let Ok(control) = GetDlgItem(Some(hwnd), id) {
-                let _ = MoveWindow(control, x, client.top + y, w.max(1), h.max(1), true);
+                theme::place(control, x, client.top + y, w.max(1), h.max(1));
             }
         };
         let (left, right) = (px(16), client.right - px(16));

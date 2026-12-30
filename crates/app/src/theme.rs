@@ -33,6 +33,22 @@ fn flags(window: HWND) -> isize {
 pub fn is_row(window: HWND) -> bool {
     flags(window) & ROW != 0
 }
+/// Move a control and draw it afresh. Copying its old pixels would carry over parts
+/// of a neighbour that it overlaps while a layout is only half applied.
+pub fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
+    // SAFETY: Geometry of a control created by this app; no pointers are retained.
+    unsafe {
+        let _ = SetWindowPos(
+            window,
+            None,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        );
+    }
+}
 pub fn add_flags(window: HWND, extra: isize) {
     // SAFETY: Scalar user data of a control created by this app.
     unsafe {

@@ -1097,7 +1097,7 @@ fn layout(window: HWND, context: &Context) {
         let (placed, cards, _) = page;
         context.cards.replace(cards);
         context.offset.set(offset);
-        let _ = MoveWindow(canvas, 0, top, view.0, view.1, true);
+        theme::place(canvas, 0, top, view.0, view.1);
         for item in &context.items {
             let show = item_visible(item, context);
             let _ = ShowWindow(item.window, if show { SW_SHOW } else { SW_HIDE });
@@ -1108,13 +1108,12 @@ fn layout(window: HWND, context: &Context) {
             } else {
                 0
             };
-            let _ = MoveWindow(
+            theme::place(
                 child,
                 rect.left,
                 rect.top - offset,
                 rect.right - rect.left,
                 rect.bottom - rect.top + drop,
-                true,
             );
         }
         let _ = InvalidateRect(Some(canvas), None, false);
@@ -1139,19 +1138,18 @@ fn layout(window: HWND, context: &Context) {
                 width + share
             };
             let height = strip.bottom - strip.top - px(6);
-            let _ = MoveWindow(item.window, x, strip.top + px(3), width, height, true);
+            theme::place(item.window, x, strip.top + px(3), width, height);
             theme::set_active(item.window, item.id - 200 == context.page);
             x += width;
         }
         if let Ok(done) = GetDlgItem(Some(window), APPLY as i32) {
             let (width, height) = (px(96), px(34));
-            let _ = MoveWindow(
+            theme::place(
                 done,
                 client.right - px(16) - width,
                 client.bottom - px(12) - height,
                 width,
                 height,
-                true,
             );
         }
         let _ = InvalidateRect(Some(window), None, true);
