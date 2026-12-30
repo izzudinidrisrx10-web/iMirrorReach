@@ -106,6 +106,17 @@ impl Chrome {
             },
         )
     }
+    /// Fit a remembered window. The spare pixel absorbs width rounding, so repeated
+    /// turns do not shrink the window.
+    pub fn refit(self, source: Extent, spot: RECT) -> Option<Sizing> {
+        self.fit(
+            source,
+            Extent {
+                width: spot.right - spot.left + 1,
+                height: spot.bottom - spot.top,
+            },
+        )
+    }
     pub fn minimum(self, source: Extent, work: RECT) -> Option<Sizing> {
         self.fit(
             source,
@@ -148,6 +159,34 @@ impl Chrome {
             proposed.top
         };
         Some(place(size, left, top, work))
+    }
+}
+/// Where the window was in portrait and in landscape, so turning the phone and back
+/// returns it to the user's place and size instead of the middle of the screen.
+#[derive(Default)]
+pub struct Places {
+    shown: Option<bool>,
+    spots: [Option<(RECT, RECT)>; 2],
+    restored: Option<RECT>,
+}
+impl Places {
+    /// The remembered place for this source, if any. `now` is the current window.
+    pub fn choose(&mut self, source: Extent, now: RECT, work: RECT) -> Option<RECT> {
+        let landscape = source.width > source.height;
+        if self.shown == Some(landscape) {
+            // A repeated fit just after a turn must not centre the window again.
+            return self.restored.filter(|rect| *rect == now);
+        }
+        if let Some(old) = self.shown.replace(landscape) {
+            self.spots[usize::from(old)] = Some((now, work));
+        }
+        self.restored = None;
+        self.spots[usize::from(landscape)]
+            .filter(|(_, monitor)| *monitor == work)
+            .map(|(rect, _)| rect)
+    }
+    pub fn returned(&mut self, rect: Option<RECT>) {
+        self.restored = rect;
     }
 }
 pub fn place(size: Extent, left: i32, top: i32, work: RECT) -> RECT {
@@ -241,6 +280,91 @@ mod tests {
             assert!(size.height <= chrome.px(269));
             assert!(size.height <= work.bottom - work.top - 2 * chrome.px(16));
         }
+    }
+    #[test]
+    fn turning_the_phone_and_back_returns_to_the_same_place() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let portrait = Extent {
+            width: 1180,
+            height: 2556,
+        };
+        let landscape = Extent {
+            width: 2556,
+            height: 1180,
+        };
+        let docked = place(
+            Extent {
+                width: 401,
+                height: 915,
+            },
+            1526,
+            0,
+            work,
+        );
+        let wide = RECT {
+            left: 60,
+            top: 60,
+            right: 1861,
+            bottom: 968,
+        };
+        let mut places = Places::default();
+        assert_eq!(places.choose(portrait, docked, work), None);
+        assert_eq!(places.choose(landscape, docked, work), None);
+        assert_eq!(places.choose(portrait, wide, work), Some(docked));
+        // A second fit keeps the restored window, unless the user has moved it.
+        places.returned(Some(docked));
+        assert_eq!(places.choose(portrait, docked, work), Some(docked));
+        assert_eq!(places.choose(portrait, wide, work), None);
+        assert_eq!(places.choose(landscape, docked, work), Some(wide));
+        // A place on another monitor, or one with a new size, is not reused.
+        let other = RECT {
+            right: 1280,
+            ..work
+        };
+        assert_eq!(places.choose(portrait, wide, other), None);
+    }
+    #[test]
+    fn refitting_a_remembered_window_never_changes_its_size() -> std::result::Result<(), String> {
+        for dpi in [96, 120, 144, 168, 192] {
+            let scale = |n| n * dpi as i32 / 96;
+            let chrome = Chrome {
+                dpi,
+                borders: Extent {
+                    width: scale(16),
+                    height: scale(39),
+                },
+                name: scale(95),
+                status: scale(110),
+                home: false,
+            };
+            for source in [(1180, 2556), (2556, 1180), (1170, 2532), (1536, 2048)] {
+                let source = Extent {
+                    width: source.0,
+                    height: source.1,
+                };
+                for height in (scale(260)..1040).step_by(7) {
+                    let limit = Extent {
+                        width: 1920,
+                        height,
+                    };
+                    let first = chrome.fit(source, limit).ok_or("first fit")?.outer;
+                    let spot = RECT {
+                        left: 40,
+                        top: 0,
+                        right: 40 + first.width,
+                        bottom: first.height,
+                    };
+                    let again = chrome.refit(source, spot).ok_or("second fit")?.outer;
+                    assert_eq!(first, again, "{dpi} {source:?} {height}");
+                }
+            }
+        }
+        Ok(())
     }
     #[test]
     fn portrait_landscape_and_all_resize_edges_fit_at_five_dpis()

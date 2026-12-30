@@ -3,7 +3,7 @@ use crate::{
     ble_panel,
     control::{self, Backend, ControlManager},
     i18n, settings_window as settings, theme, toolbar,
-    window_layout::{self, Chrome, Extent},
+    window_layout::{self, Chrome, Extent, Places},
     worker::{self, Worker},
 };
 use imirror_coordinate_map::{Mapper, Point, Rect, Rotation, ScaleMode, Size};
@@ -144,6 +144,7 @@ struct Ui {
     window_baseline: Option<serde_json::Value>,
     layout_fixture: Option<Extent>,
     last_monitor: Option<(i32, i32, i32, i32)>,
+    places: Places,
     closing: Option<Closing>,
     shutdown_report: std::path::PathBuf,
     compact_after_disconnect: bool,
@@ -266,6 +267,8 @@ impl Ui {
         if unsafe { IsZoomed(self.window).as_bool() } {
             return;
         }
+        // The next connection starts fresh in the middle of the screen.
+        self.places = Places::default();
         let result = (|| -> windows::core::Result<()> {
             let work = window_layout::monitor(self.window, None)?.rcWork;
             let size = self.chrome()?.compact(work);
@@ -337,6 +340,11 @@ impl Ui {
         if self.sizing || self.fullscreen.is_some() || unsafe { IsZoomed(self.window).as_bool() } {
             return false;
         }
+        // A minimized window has no real position to remember. Fit it once restored.
+        // SAFETY: Read-only state of the UI-owned top-level window.
+        if unsafe { IsIconic(self.window).as_bool() } {
+            return false;
+        }
         // SAFETY: Do not relocate chrome under a native button/slider press.
         // This defers layout only; no click is retried or synthesized.
         let capture = unsafe { GetCapture() };
@@ -359,7 +367,24 @@ impl Ui {
                 baseline["requested_toolbar_height"] = serde_json::json!(size.toolbar);
                 self.window_baseline = Some(baseline);
             }
-            let rect = window_layout::centered(size.outer, monitor.rcWork);
+            let mut now = RECT::default();
+            // SAFETY: Read-only rectangle of this live app window.
+            unsafe { GetWindowRect(self.window, &mut now)? };
+            let spot = self
+                .places
+                .choose(source, now, monitor.rcWork)
+                .filter(|_| suggested.is_none())
+                .and_then(|spot| Some((spot, chrome.refit(source, spot)?.outer)));
+            let (outer, rect) = if let Some((spot, outer)) = spot {
+                // Exactly where it was. Clamping would count the invisible resize
+                // border and push a window away from the edge of the screen.
+                (outer, spot)
+            } else {
+                (
+                    size.outer,
+                    window_layout::centered(size.outer, monitor.rcWork),
+                )
+            };
             self.control.release();
             // SAFETY: Resize only the containing window. The existing preview
             // HWND and its native video session/renderer remain unchanged.
@@ -369,8 +394,8 @@ impl Ui {
                     None,
                     rect.left,
                     rect.top,
-                    size.outer.width,
-                    size.outer.height,
+                    outer.width,
+                    outer.height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )?;
             }
@@ -378,6 +403,11 @@ impl Ui {
             self.last_monitor = Some(monitor_key(monitor.rcWork));
             layout(self);
             crate::companion::settle(self.window);
+            let mut settled = RECT::default();
+            // SAFETY: Read-only rectangle of this live app window.
+            let known = unsafe { GetWindowRect(self.window, &mut settled) }.is_ok();
+            self.places
+                .returned((known && spot.is_some()).then_some(settled));
             Ok(true)
         })();
         match result {
@@ -1127,6 +1157,7 @@ pub fn run(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
         window_baseline: None,
         layout_fixture,
         last_monitor: None,
+        places: Places::default(),
         closing: None,
         shutdown_report,
         compact_after_disconnect: false,
